@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "scan": {
+    "follow_symlinks": false,
+    "pixel_extensions": [
+      ".jpg",
+      ".jpeg",
+      ".png",
+      ".tif",
+      ".tiff",
+      ".bmp",
+      ".webp"
+    ],
+    "metadata_only_extensions": [
+      ".heic",
+      ".heif",
+      ".cr2",
+      ".cr3",
+      ".nef",
+      ".arw",
+      ".dng",
+      ".rw2",
+      ".orf",
+      ".raf"
+    ]
+  },
+  "analysis": {
+    "aperture_warning_from": 16.0,
+    "high_iso_warning_from": 1600,
+    "burst_interval_seconds": 1.0,
+    "burst_min_length": 6,
+    "max_image_pixels": 250000000,
+    "max_decode_memory_mb": 2048,
+    "detect_exact_duplicates": true,
+    "focal_group_rounding_mm": 0.06,
+    "slow_shutter_min_s": 0.0333,
+    "slow_shutter_factor": 4.0,
+    "slow_shutter_min_sample": 10,
+    "regularity_run_min_length": 5,
+    "regularity_tolerance_ratio": 0.2,
+    "regularity_break_factor": 5.0,
+    "regularity_significant_coverage": 0.2,
+    "read_check_mode": "full",
+    "max_workers": null
+  },
+  "exiftool": {
+    "batch_size": 300,
+    "timeout_seconds": 120.0,
+    "write_timeout_seconds": 60
+  },
+  "preparation": {
+    "move_rejected_to": "_Rejected",
+    "move_unreadable_to": "_Rejected/Unreadable",
+    "reject_if_rejected_exists": true,
+    "reject_if_prep_dir_exists": true,
+    "prep_dir": "_prep",
+    "reject_if_pending_review": true,
+    "minimumdigits": 2,
+    "extension_case": "preserve",
+    "compute_full_sha256": false,
+    "integrity_mode": "partial",
+    "archive_timestamp_format": "%Y-%m-%d_%H%M%S",
+    "archive_max_retries": 5
+  },
+  "report": {
+    "html_table_max_rows": 1000,
+    "default_output_dir": "_prep/reports"
+  },
+  "metashape": {
+    "headless_timeout_seconds": 600,
+    "executable_path": null
+  },
+  "logging": {
+    "level": "INFO",
+    "path": "%LOCALAPPDATA%/PhotogrammetryAnalyser/logs",
+    "rotation_mb": 10,
+    "keep_files": 5
+  }
+}

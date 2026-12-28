@@ -1,0 +1,11 @@
+Photogrammetry Dataset Analyser
+Copyright 2026 Hocine Dahmani
+
+Ce produit a été créé par Hocine Dahmani et est distribué sous
+licence Apache License, Version 2.0 (voir le fichier LICENSE).
+
+Composant tiers embarqué (distribution Windows) :
+- ExifTool (resources/exiftool/) par Phil Harvey — soumis à sa propre
+  licence (voir resources/exiftool/LICENSE, ainsi que les notices Perl
+  de exiftool_files/). Ce composant n'est pas couvert par la licence
+  Apache 2.0 de ce dépôt.

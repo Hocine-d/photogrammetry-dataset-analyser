@@ -1,0 +1,116 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photogrammetry-analyser"
+version = "0.9.0"
+description = "Photogrammetry Dataset Analyser - contrôle préalable des jeux de photographies destinés à la photogrammétrie"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE.txt"]
+authors = [
+    { name = "Hocine Dahmani" },
+]
+keywords = [
+    "photogrammetry",
+    "metashape",
+    "exiftool",
+    "quality-control",
+    "pyside6",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "PySide6>=6.6",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9",
+    "pytest-qt>=4.5",
+    "pytest-cov>=7",
+    "ruff>=0.17",
+    "mypy>=2.4",
+    "vulture>=2.16",
+    "bandit>=1.9",
+    "pip-audit>=2.10",
+]
+
+[project.urls]
+Homepage = "https://github.com/Hocine-d/photogrammetry-dataset-analyser"
+Repository = "https://github.com/Hocine-d/photogrammetry-dataset-analyser"
+Issues = "https://github.com/Hocine-d/photogrammetry-dataset-analyser/issues"
+Changelog = "https://github.com/Hocine-d/photogrammetry-dataset-analyser/blob/main/CHANGELOG.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.mypy]
+explicit_package_bases = true
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+ignore = [
+    # (str, Enum) conservé : StrEnum modifierait str(enum) et format(enum).
+    "UP042",
+]
+
+[tool.vulture]
+ignore_decorators = ["@pytest.fixture*"]
+ignore_names = [
+    "_fatal_error",
+    "cls",
+    "file",
+    "lineno",
+    "_WARN_SAVED",
+    "question_result",
+    "information_result",
+    "warning_result",
+    "critical_result",
+    "directory_result",
+    "save_file_result",
+    "open_file_result",
+    "fontMetrics",
+    "state",
+    "features",
+    "rule_filter",
+    "severity_filter",
+    "_active_task",
+    "_exif_operation",
+    "_executable",
+    "_worker",
+    "_source",
+    "_prep_dir",
+    "OpenKey",
+    "QueryInfoKey",
+    "EnumKey",
+    "QueryValueEx",
+    "addPhotos",
+    "addChunk",
+    "Document",
+    "readline",
+    "terminate",
+    "kill",
+    "tzname",
+    "HKEY_CURRENT_USER",
+    "KEY_WOW64_32KEY",
+]

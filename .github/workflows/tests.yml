@@ -1,0 +1,61 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Python ${{ matrix.python-version }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONFAULTHANDLER: "1"
+
+    steps:
+      - name: Récupérer le projet
+        uses: actions/checkout@v7
+
+      - name: Installer Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Installer les dépendances
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Exécuter la suite complète avec couverture
+        run: >-
+          python -m pytest tests
+          --cov=config --cov=core --cov=readers --cov=rules --cov=services --cov=gui
+          --cov-report=term-missing -ra
+
+      - name: Vérifier la stabilité Qt (5 répétitions)
+        shell: pwsh
+        run: |
+          1..5 | ForEach-Object {
+            python -m pytest tests/gui/test_gui_main_window.py tests/gui/test_gui_worker_runner.py -q
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Ruff (bloquant)
+        run: python -m ruff check config core readers rules services gui main.py tests
+
+      - name: Mypy (production non Qt, bloquant)
+        run: python -m mypy --check-untyped-defs config/ core/ readers/ rules/ services/
+
+      - name: Mypy (suivi global de dette)
+        continue-on-error: true
+        run: python -m mypy --check-untyped-defs tests/

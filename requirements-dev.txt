@@ -1,0 +1,8 @@
+pytest>=9
+pytest-qt>=4.5
+pytest-cov>=7
+ruff>=0.17
+mypy>=2.4
+vulture>=2.16
+bandit>=1.9
+pip-audit>=2.10

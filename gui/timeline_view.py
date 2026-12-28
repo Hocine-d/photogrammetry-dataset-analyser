@@ -1,0 +1,1525 @@
+"""Frise temporelle interactive de la vue des résultats.
+
+Révèle la structure de capture (sessions, trous de couverture, rafales)
+et permet le tri par sélection. Deux échelles : temps réel et temps compressé
+(Δt^0,35). Le couple « Fenêtre » / « Position » permet de zoomer puis de
+parcourir la frise.
+
+Couplages documentés :
+- Lit ``findings_for_path`` / ``severity_for_path`` (avec repli sur
+  ``_severity_by_photo``) sur ``PhotoTableModel`` et ``lock_reason`` sur
+  ``PhotoFilterProxy`` (via ``model_lock_reason``, avec repli sur
+  ``rejections_locked``).
+- Le menu contextuel émet ``rejectionRequested(chemins, rejeté)`` par lot
+  (``ResultsPanel._set_rejection`` met à jour le store puis le modèle via
+  ``model.set_status_codes()`` sans réémettre ``rejectionToggled``),
+  ``showInTableRequested(chemin)``,
+  ``showInGalleryRequested(chemin)`` et ``showInGpsMapRequested(chemin)``
+  pour une sélection unique (ce dernier exige une photographie géolocalisée).
+- En l'absence de ``set_source_path()`` explicite, ``_resolved_dataset_name()``
+  recherche ``PhotoGalleryView`` dans la fenêtre parente pour lire
+  ``gallery._source_path``.
+"""
+from __future__ import annotations
+
+import html
+import math
+from bisect import bisect_left, bisect_right
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import (
+    QByteArray,
+    QDir,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    QStandardPaths,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QImageWriter,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRegion,
+)
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.models import SEVERITY_LABELS, SEVERITY_ORDER
+from gui import CONTEXT_MENU_QSS
+from gui.gps_projection import is_valid_lat_lon
+from gui.photo_detail import SEVERITY_COLORS
+from gui.results_view import (
+    STATUS_GROUP_LABELS,
+    STATUS_GROUP_OF_CODE,
+    PhotoGalleryView,
+    display_status_label,
+)
+from gui.workflow_state import (
+    LOCK_REASON_DUPLICATES,
+    lock_reason_menu_label,
+    lock_reason_tooltip,
+    model_lock_reason,
+)
+from rules.messages import fr_number
+
+_TIMELINE_PALETTES = {
+    "Spectral": ("#4cc9f0", "#f72585", "#9d4edd", "#ff9e00", "#06d6a0", "#ffd60a", "#ef476f", "#118ab2"),
+    "Océan": ("#38bdf8", "#22d3ee", "#2dd4bf", "#60a5fa", "#818cf8", "#a5b4fc", "#0ea5e9", "#67e8f9"),
+    "Braise": ("#ff9e00", "#ffd60a", "#ef476f", "#f72585", "#fb8500", "#ffb703", "#e5383b", "#ff7096"),
+}
+
+_TIMELINE_SHAPES = ("circle", "square", "triangle", "diamond", "bar", "cross", "dot", "chevron")
+
+_TIMELINE_STATUS_COLORS = {"conserved": "#22c55e", "rejected": "#ef4444", "unusable": "#6b7280"}
+
+_COMPRESSED_EXPONENT = 0.35
+_MIN_GAP_THRESHOLD_S = 0.5
+_MIN_TICK_SPACING_PX = 52
+_MARK_HEIGHT_PX = 98
+_SELECTED_MARK_HEIGHT_FACTOR = 1.10
+_ZOOM_WHEEL_BASE = 1.18
+_FULL_SPAN_EPSILON = 0.999
+_HIT_RADIUS_PX = 7.0
+_MIN_SESSION_LABEL_WIDTH_PX = 48
+
+
+@contextmanager
+def _painter_scope(device):
+    painter = QPainter(device)
+    try:
+        yield painter
+    finally:
+        if painter.isActive():
+            painter.end()
+
+
+def _photo_epoch(record):
+    """Secondes epoch de la prise de vue, ou None si absente ou invalide."""
+    value = getattr(record, "datetime_original", None)
+    if value is None or isinstance(value, bool):
+        return None
+    epoch = None
+    if isinstance(value, (int, float)):
+        epoch = float(value)
+    else:
+        stamp = getattr(value, "timestamp", None)
+        if callable(stamp):
+            try:
+                epoch = float(stamp())
+            except (OverflowError, OSError, ValueError):
+                return None
+        elif isinstance(value, str):
+            try:
+                epoch = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except (OverflowError, OSError, ValueError):
+                return None
+    if epoch is None or not math.isfinite(epoch):
+        return None
+    return epoch
+
+
+def _fmt_span(seconds: float) -> str:
+    """Formate une durée pour les bandereaux (« trou », extrême de frise).
+
+    Plages continues : < 90 s en dixièmes de seconde, < 60 min en minutes,
+    < 48 h en « h min », au-delà en jours décimaux. Les bornes évitent les
+    sauts d'affichage (une durée de 3590 s reste plafonnée à « 59 min »,
+    et 3600 s s'affiche « 1 h 00 » dès la première heure).
+    """
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(value):
+        return "—"
+    value = max(0.0, value)
+    if value < 90:
+        return f"{value:.1f} s"
+    if value < 3600:
+        minutes = min(59, int(round(value / 60)))
+        return f"{minutes} min"
+    if value < 172800:
+        hours = int(value // 3600)
+        minutes = int((value % 3600) // 60)
+        return f"{hours} h {minutes:02d}"
+    return f"{value / 86400:.1f} j"
+
+
+def _fmt_local(epoch: float, strftime_format: str) -> str:
+    """Formatage local d'un instant epoch, protégé : une date EXIF aberrante
+    (hors plage du système) affiche « — » au lieu de faire planter le rendu
+    de la frise, du tooltip ou des graduations."""
+    try:
+        return datetime.fromtimestamp(epoch).strftime(strftime_format)
+    except (OverflowError, OSError, ValueError):
+        return "—"
+
+
+def _fmt_tick(epoch: float, span: float) -> str:
+    if span < 180:
+        return _fmt_local(epoch, "%H:%M:%S")
+    if span < 172800:
+        return _fmt_local(epoch, "%H:%M")
+    if span < 2592000:
+        return _fmt_local(epoch, "%d/%m %H:%M")
+    return _fmt_local(epoch, "%d/%m/%y")
+
+
+def _focal_key(record) -> float:
+    raw = getattr(record, "focal_length_mm", None)
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value <= 0.0:
+        return 0.0
+    return round(value, 1)
+
+
+def _entry_severity(model, relative_path: str) -> str:
+    if hasattr(model, "findings_for_path") and hasattr(model, "severity_for_path"):
+        if not model.findings_for_path(relative_path):
+            return ""
+        return model.severity_for_path(relative_path)
+    severity_map = getattr(model, "_severity_by_photo", None)
+    if isinstance(severity_map, Mapping):
+        return severity_map.get(relative_path, "")
+    return ""
+
+
+class _TimelineCanvas(QWidget):
+    """Zone dessinée : sessions, trous, rafales, marques, axe, sélection."""
+
+    def __init__(self, owner: PhotoTimelineView) -> None:
+        super().__init__(owner)
+        self._owner = owner
+        self.setMinimumHeight(280)
+        self.setMouseTracking(True)
+        self._hover = -1
+        self._band_start = None
+        self._band_end = None
+        self._pan_anchor = None
+        self._plot = QRect()
+        self._baseline = 0
+
+    def sizeHint(self) -> QSize:
+        return QSize(900, 320)
+
+    def _x_of(self, position: float) -> float:
+        owner = self._owner
+        span = max(1e-9, owner._view1 - owner._view0)
+        return self._plot.left() + (position - owner._view0) / span * self._plot.width()
+
+    def _pos_of(self, x: float) -> float:
+        owner = self._owner
+        if self._plot.width() <= 0:
+            return (owner._view0 + owner._view1) / 2.0
+        span = max(1e-9, owner._view1 - owner._view0)
+        return owner._view0 + (x - self._plot.left()) / self._plot.width() * span
+
+    def _cancel_interaction(self) -> None:
+        had_band = self._band_start is not None or self._band_end is not None
+        self._pan_anchor = None
+        self._band_start = None
+        self._band_end = None
+        self.setCursor(Qt.ArrowCursor)
+        if had_band:
+            self.update()
+
+    def _entry_at(self, x: float, y: float) -> int:
+        owner = self._owner
+        entries = owner._entries
+        if not entries or self._plot.width() <= 0:
+            return -1
+        if not (self._plot.top() <= y <= self._baseline + 14):
+            return -1
+        span = max(1e-9, owner._view1 - owner._view0)
+        tol_pos = ((_HIT_RADIUS_PX + 1.0) / self._plot.width()) * span
+        target_pos = self._pos_of(x)
+        lo = bisect_left(entries, target_pos - tol_pos, key=lambda e: e["pos"])
+        hi = bisect_right(entries, target_pos + tol_pos, key=lambda e: e["pos"])
+        best, best_distance = -1, _HIT_RADIUS_PX
+        for index in range(lo, hi):
+            entry = entries[index]
+            if owner._hide_rejected and entry["status"] == "rejected":
+                continue
+            px = self._x_of(entry["pos"])
+            if px < self._plot.left() - 2 or px > self._plot.right() + 2:
+                continue
+            distance = abs(px - x)
+            if distance <= best_distance:
+                best, best_distance = index, distance
+        return best
+
+    def paintEvent(self, event) -> None:
+        with _painter_scope(self) as painter:
+            self._paint_scene(painter)
+
+    def _paint_scene(self, painter: QPainter) -> None:
+        painter.setRenderHint(QPainter.Antialiasing)
+        area = self.rect()
+        painter.fillRect(area, QColor("#12141a"))
+        painter.setPen(QPen(QColor("#2a2e38"), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(area.adjusted(0, 0, -1, -1), 10, 10)
+        owner = self._owner
+        entries = owner._entries
+        if not entries:
+            painter.setPen(QColor("#9aa3b2"))
+            message = "Aucune photographie datée dans la vue courante."
+            if owner._undated:
+                message += (
+                    f"\n{len(owner._undated)} fichier(s) sans date EXIF : "
+                    "impossible à placer sur l'axe."
+                )
+            painter.drawText(area, Qt.AlignCenter, message)
+            return
+        self._plot = QRect(
+            area.left() + 25, area.top() + 30,
+            max(40, area.width() - 45), max(60, area.height() - 86),
+        )
+        plot = self._plot
+        self._baseline = plot.bottom() - 22
+        gradient = QLinearGradient(plot.topLeft(), plot.bottomLeft())
+        gradient.setColorAt(0.0, QColor("#191d25"))
+        gradient.setColorAt(1.0, QColor("#101217"))
+        painter.fillRect(plot, gradient)
+        small = QFont(self.font())
+        small.setPointSizeF(max(7.5, self.font().pointSizeF() - 1.5))
+        if owner._show_sessions:
+            for number, (first, last) in enumerate(owner._sessions):
+                x0 = max(plot.left(), self._x_of(entries[first]["pos"]) - 6)
+                x1 = min(plot.right(), self._x_of(entries[last]["pos"]) + 6)
+                if x1 <= plot.left() or x0 >= plot.right():
+                    continue
+                tint = QColor(76, 201, 240, 16) if number % 2 == 0 else QColor(157, 78, 221, 16)
+                painter.fillRect(QRectF(x0, plot.top(), x1 - x0, plot.height()), tint)
+                if number > 0:
+                    painter.setPen(QPen(QColor("#2a2e38"), 1, Qt.DashLine))
+                    painter.drawLine(QPointF(x0, plot.top()), QPointF(x0, plot.bottom()))
+                avail = x1 - x0 - 10
+                if avail >= _MIN_SESSION_LABEL_WIDTH_PX:
+                    count = last - first + 1
+                    unit = "photo" if count <= 1 else "photos"
+                    painter.setPen(QColor("#8ab4ff"))
+                    painter.setFont(small)
+                    label = f"Session {number + 1} · {count} {unit}"
+                    painter.drawText(
+                        QRectF(x0 + 5, plot.top() + 3, avail, 15),
+                        Qt.AlignLeft | Qt.AlignVCenter, label,
+                    )
+        if owner._show_gaps:
+            for index, delta in owner._gaps:
+                x0 = self._x_of(entries[index]["pos"])
+                x1 = self._x_of(entries[index + 1]["pos"])
+                if x1 <= plot.left() or x0 >= plot.right() or x1 - x0 < 2:
+                    continue
+                x0, x1 = max(plot.left(), x0), min(plot.right(), x1)
+                zone = QRectF(x0, plot.top() + 20, x1 - x0, plot.height() - 20)
+                painter.fillRect(zone, QColor(239, 68, 68, 26))
+                painter.setPen(QPen(QColor(239, 68, 68, 70), 1))
+                painter.save()
+                painter.setClipRect(zone)
+                hatch = x0 - zone.height()
+                while hatch < x1:
+                    painter.drawLine(
+                        QPointF(hatch, zone.bottom()),
+                        QPointF(hatch + zone.height(), zone.top()),
+                    )
+                    hatch += 9
+                painter.restore()
+                if x1 - x0 > 46:
+                    painter.setPen(QColor("#fca5a5"))
+                    painter.setFont(small)
+                    painter.drawText(
+                        zone.adjusted(2, 2, -2, -2),
+                        Qt.AlignHCenter | Qt.AlignTop,
+                        "trou " + _fmt_span(delta),
+                    )
+        height = owner._mark_height
+        span_pos = max(1e-9, owner._view1 - owner._view0)
+        margin_pos = (4.0 / max(1, plot.width())) * span_pos
+        lo = bisect_left(entries, owner._view0 - margin_pos, key=lambda e: e["pos"])
+        hi = bisect_right(entries, owner._view1 + margin_pos, key=lambda e: e["pos"])
+        for index in range(lo, hi):
+            entry = entries[index]
+            if owner._hide_rejected and entry["status"] == "rejected":
+                continue
+            px = self._x_of(entry["pos"])
+            if px < plot.left() - 3 or px > plot.right() + 3:
+                continue
+            color = QColor(owner.color_of(entry))
+            selected = entry["path"] in owner._selection
+            hovered = index == self._hover
+            if entry["status"] == "rejected":
+                color = color.darker(135)
+            pen = QPen(color, 3.0 if selected else 2.0)
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            mark_height = height * (_SELECTED_MARK_HEIGHT_FACTOR if selected else 1.0)
+            top = self._baseline - mark_height
+            painter.drawLine(QPointF(px, self._baseline), QPointF(px, top))
+            owner.draw_shape(painter, px, top - 4, entry, color, selected)
+            if hovered:
+                painter.setPen(QPen(QColor(255, 255, 255, 60), 1, Qt.DotLine))
+                painter.drawLine(QPointF(px, plot.top()), QPointF(px, plot.bottom()))
+        if owner._show_bursts:
+            for first, last in owner._bursts:
+                x0 = self._x_of(entries[first]["pos"])
+                x1 = self._x_of(entries[last]["pos"])
+                if x1 <= plot.left() or x0 >= plot.right():
+                    continue
+                x0, x1 = max(plot.left(), x0), min(plot.right(), x1)
+                y = self._baseline + 8
+                painter.setPen(QPen(QColor("#f59e0b"), 2))
+                painter.drawLine(QPointF(x0, y), QPointF(x1, y))
+                painter.drawLine(QPointF(x0, y - 3), QPointF(x0, y + 3))
+                painter.drawLine(QPointF(x1, y - 3), QPointF(x1, y + 3))
+                if x1 - x0 > 34:
+                    painter.setPen(QColor("#fbbf24"))
+                    painter.setFont(small)
+                    painter.drawText(
+                        QRectF(x0, y + 2, x1 - x0, 14),
+                        Qt.AlignCenter,
+                        f"×{last - first + 1}",
+                    )
+        self._draw_axis_ticks(painter, plot, owner, entries)
+        if self._band_start is not None and self._band_end is not None:
+            x0, x1 = sorted((self._band_start, self._band_end))
+            band = QRectF(x0, plot.top(), max(1, x1 - x0), plot.height())
+            painter.fillRect(band, QColor(76, 201, 240, 40))
+            painter.setPen(QPen(QColor("#4cc9f0"), 1))
+            painter.drawRect(band)
+        if owner._undated:
+            painter.setPen(QColor("#f59e0b"))
+            painter.setFont(small)
+            painter.drawText(
+                QRect(plot.left(), area.bottom() - 18, plot.width(), 16),
+                Qt.AlignRight | Qt.AlignVCenter,
+                f"{len(owner._undated)} sans date EXIF (hors axe)",
+            )
+
+    def _draw_axis_ticks(
+        self,
+        painter: QPainter,
+        plot: QRect,
+        owner: PhotoTimelineView,
+        entries: list[dict],
+    ) -> None:
+        painter.setPen(QPen(QColor("#3a4150"), 1))
+        painter.drawLine(QPointF(plot.left(), plot.bottom()), QPointF(plot.right(), plot.bottom()))
+        painter.setFont(self.font())
+        lo = bisect_left(entries, owner._view0 - 1e-9, key=lambda e: e["pos"])
+        hi = bisect_right(entries, owner._view1 + 1e-9, key=lambda e: e["pos"])
+        visible = [
+            e for e in entries[lo:hi]
+            if not (owner._hide_rejected and e["status"] == "rejected")
+        ]
+        if not visible:
+            return
+        if len(visible) >= 2:
+            visible_span = visible[-1]["t"] - visible[0]["t"]
+        else:
+            visible_span = (entries[-1]["t"] - entries[0]["t"]) * max(1e-9, owner._view1 - owner._view0)
+        span_pos = max(1e-9, owner._view1 - owner._view0)
+        ticks = min(8, len(visible))
+        used: list[float] = []
+        for step in range(ticks):
+            position = owner._view0 + span_pos * (step / max(1, ticks - 1))
+            idx = bisect_left(visible, position, key=lambda e: e["pos"])
+            candidates = []
+            if idx < len(visible):
+                candidates.append(visible[idx])
+            if idx > 0:
+                candidates.append(visible[idx - 1])
+            nearest = min(candidates, key=lambda e: abs(e["pos"] - position))
+            px = self._x_of(nearest["pos"])
+            if px < plot.left() - 1 or px > plot.right() + 1:
+                continue
+            if any(abs(px - u) < _MIN_TICK_SPACING_PX for u in used):
+                continue
+            used.append(px)
+            painter.setPen(QPen(QColor("#3a4150"), 1))
+            painter.drawLine(QPointF(px, plot.bottom()), QPointF(px, plot.bottom() + 4))
+            painter.setPen(QColor("#9aa3b2"))
+            painter.drawText(
+                QRectF(px - 40, plot.bottom() + 5, 80, 16),
+                Qt.AlignCenter,
+                _fmt_tick(nearest["t"], visible_span),
+            )
+
+    def mouseMoveEvent(self, event) -> None:
+        position = event.position()
+        if self._pan_anchor is not None:
+            delta = (self._pan_anchor - position.x()) / max(1, self._plot.width())
+            self._owner.pan(delta * (self._owner._view1 - self._owner._view0))
+            self._pan_anchor = position.x()
+            return
+        if self._band_start is not None:
+            self._band_end = position.x()
+            self.update()
+            return
+        found = self._entry_at(position.x(), position.y())
+        if found != self._hover:
+            self._hover = found
+            self.update()
+        if found >= 0:
+            self.setToolTip(self._owner.tooltip_of(self._owner._entries[found]))
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.setToolTip("")
+            self.setCursor(Qt.ArrowCursor)
+
+    def mousePressEvent(self, event) -> None:
+        position = event.position()
+        if event.button() == Qt.MiddleButton or (
+            event.button() == Qt.LeftButton and event.modifiers() & Qt.ShiftModifier
+        ):
+            self._band_start = None
+            self._band_end = None
+            self._pan_anchor = position.x()
+            self.setCursor(Qt.ClosedHandCursor)
+            return
+        if event.button() == Qt.LeftButton:
+            self._pan_anchor = None
+            found = self._entry_at(position.x(), position.y())
+            if found >= 0:
+                self._owner.select_entry(found, bool(event.modifiers() & Qt.ControlModifier))
+            else:
+                self._band_start = position.x()
+                self._band_end = position.x()
+            return
+        if event.button() == Qt.RightButton:
+            self._cancel_interaction()
+            found = self._entry_at(position.x(), position.y())
+            self._owner.show_context_menu(found, self.mapToGlobal(position.toPoint()))
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._pan_anchor is not None and event.button() in (Qt.MiddleButton, Qt.LeftButton):
+            self._pan_anchor = None
+            self.setCursor(Qt.ArrowCursor)
+            return
+        if (
+            event.button() == Qt.LeftButton
+            and self._band_start is not None
+            and self._band_end is not None
+        ):
+            x0, x1 = sorted((self._band_start, self._band_end))
+            if x1 - x0 > 4:
+                self._owner.select_range(x0, x1, bool(event.modifiers() & Qt.ControlModifier))
+            self._band_start = None
+            self._band_end = None
+            self.update()
+
+    def focusOutEvent(self, event) -> None:
+        self._cancel_interaction()
+        super().focusOutEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        self._owner.reset_view()
+
+    def wheelEvent(self, event) -> None:
+        steps = event.angleDelta().y() / 120.0
+        if not steps or not self._owner._entries:
+            event.ignore()
+            return
+        if self._plot.width() > 0:
+            clamped_x = max(
+                float(self._plot.left()),
+                min(float(self._plot.right()), event.position().x()),
+            )
+            anchor = self._pos_of(clamped_x)
+        else:
+            anchor = (self._owner._view0 + self._owner._view1) / 2.0
+        self._owner.zoom(_ZOOM_WHEEL_BASE ** (-steps), anchor)
+        event.accept()
+
+
+class PhotoTimelineView(QWidget):
+    """Frise temporelle de la prise de vue, avec tri et sélection intégrés.
+
+    Lit la structure temporelle : sessions (ruptures longues), trous de
+    couverture (intervalles anormaux dans une session), rafales (prises
+    très rapprochées). Partage le proxy du tableau et de la galerie.
+
+    Deux échelles : temps réel (durée vraie) et temps compressé (Δt^0,35,
+    ordre et monotonie conservés, rapports de durée déformés). Le couple
+    « Fenêtre » / « Position » donne le zoom puis le parcours de la frise.
+    """
+
+    photoSelected = Signal(str)
+    selectionChanged = Signal(list)
+    rejectionRequested = Signal(list, bool)
+    showInTableRequested = Signal(str)
+    showInGalleryRequested = Signal(str)
+    showInGpsMapRequested = Signal(str)
+
+    #: Pas du curseur « Position » : assez fin pour ne pas sauter une
+    #: demi-fenêtre à chaque cran lorsque le zoom est fort.
+    _POSITION_STEPS = 2000
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._proxy = None
+        self._entries: list[dict] = []
+        self._undated: list[dict] = []
+        self._by_path: dict[str, dict] = {}
+        self._sessions: list[tuple[int, int]] = []
+        self._gaps: list[tuple[int, float]] = []
+        self._bursts: list[tuple[int, int]] = []
+        self._camera_keys: list[str] = []
+        self._focal_keys: list[float] = []
+        self._camera_index: dict[str, int] = {}
+        self._focal_index: dict[float, int] = {}
+        self._camera_counts: Counter[str] = Counter()
+        self._focal_counts: Counter[float] = Counter()
+        self._selection: set[str] = set()
+        self._view0, self._view1 = 0.0, 1.0
+        # Hauteur des marques : constante de rendu (aucune donnée encodée).
+        self._mark_height = _MARK_HEIGHT_PX
+        self._show_sessions = True
+        self._show_gaps = True
+        self._show_bursts = True
+        self._hide_rejected = False
+        self._dataset_name = ""
+        self._last_export_dir = ""
+        # En mode sélection partagée (ResultsPanel), les purges internes liées à
+        # la visibilité (filtre, « Masquer rejetées ») n'émettent pas
+        # selectionChanged : la sélection globale est gérée par le panneau.
+        self._shared_selection = False
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+        first = QHBoxLayout()
+        first.setSpacing(8)
+        self.color_mode = QComboBox()
+        for label, key in (("Statut", "status"), ("Appareil", "camera"), ("Focale", "focal"),
+                           ("Niveau", "severity"), ("GPS", "gps")):
+            self.color_mode.addItem("Couleur : " + label, key)
+        self.palette_mode = QComboBox()
+        for name in _TIMELINE_PALETTES:
+            self.palette_mode.addItem("Palette : " + name, name)
+        self.scale_mode = QComboBox()
+        for label, key in (("Temps réel", "time"), ("Temps compressé", "compressed")):
+            self.scale_mode.addItem("Échelle : " + label, key)
+        self.scale_mode.setCurrentIndex(0)
+        self.session_spin = QSpinBox()
+        self.session_spin.setRange(1, 1440)
+        self.session_spin.setValue(15)
+        self.session_spin.setSuffix(" min")
+        self.session_spin.setToolTip("Rupture au-delà de cet intervalle = nouvelle session.")
+        self.gap_spin = QDoubleSpinBox()
+        self.gap_spin.setRange(1.5, 60.0)
+        self.gap_spin.setValue(4.0)
+        self.gap_spin.setSingleStep(0.5)
+        self.gap_spin.setPrefix("×")
+        self.gap_spin.setToolTip(
+            "Trou = intervalle supérieur à ce facteur × l'intervalle médian "
+            "(médiane haute : à effectif pair, l'intervalle juste au-dessus du milieu)."
+        )
+        self.burst_spin = QDoubleSpinBox()
+        self.burst_spin.setRange(0.05, 30.0)
+        self.burst_spin.setValue(1.0)
+        self.burst_spin.setSingleStep(0.1)
+        self.burst_spin.setSuffix(" s")
+        self.burst_spin.setToolTip("Rafale = photos espacées de moins de ce délai.")
+        for widget in (self.color_mode, self.palette_mode, self.scale_mode,
+                       self.session_spin, self.gap_spin, self.burst_spin):
+            first.addWidget(widget)
+        first.addStretch(1)
+        root.addLayout(first)
+        second = QHBoxLayout()
+        second.setSpacing(8)
+        zoom_label = QLabel("Fenêtre")
+        zoom_label.setStyleSheet("color: #9aa3b2;")
+        self.zoom_slider = QSlider(Qt.Horizontal)
+        self.zoom_slider.setRange(2, 100)
+        self.zoom_slider.setValue(100)
+        self.zoom_slider.setFixedWidth(110)
+        self.zoom_slider.setInvertedAppearance(True)
+        self.zoom_slider.setToolTip(
+            "Largeur de la fenêtre affichée (zoom). Molette sur la frise : zoom."
+        )
+        position_label = QLabel("Position")
+        position_label.setStyleSheet("color: #9aa3b2;")
+        self.position_slider = QSlider(Qt.Horizontal)
+        self.position_slider.setRange(0, self._POSITION_STEPS)
+        self.position_slider.setValue(0)
+        self.position_slider.setFixedWidth(110)
+        # Actif seulement si la fenêtre est zoomée.
+        self.position_slider.setEnabled(False)
+        self.position_slider.setToolTip(
+            "Déplace la fenêtre zoomée le long de la frise (gauche → droite). "
+            "Shift+glisser ou bouton du milieu : déplacement à la souris."
+        )
+        self.sessions_check = QCheckBox("Sessions")
+        self.sessions_check.setChecked(True)
+        self.gaps_check = QCheckBox("Trous")
+        self.gaps_check.setChecked(True)
+        self.bursts_check = QCheckBox("Rafales")
+        self.bursts_check.setChecked(True)
+        self.hide_rejected_check = QCheckBox("Masquer rejetées")
+        reset_button = QPushButton("Recentrer")
+        reset_button.clicked.connect(self.reset_view)
+        export_button = QPushButton("Exporter PNG")
+        export_button.setProperty("accent", True)
+        export_button.clicked.connect(self.export_png)
+        for widget in (zoom_label, self.zoom_slider, position_label, self.position_slider,
+                       self.sessions_check, self.gaps_check, self.bursts_check,
+                       self.hide_rejected_check, reset_button, export_button):
+            second.addWidget(widget)
+        second.addStretch(1)
+        root.addLayout(second)
+        self._canvas = _TimelineCanvas(self)
+        root.addWidget(self._canvas, 1)
+        self._footer_panel = QWidget(self)
+        self._footer_panel.setObjectName("timelineFooter")
+        self._footer_panel.setStyleSheet("#timelineFooter { background: transparent; }")
+        footer_layout = QVBoxLayout(self._footer_panel)
+        footer_layout.setContentsMargins(0, 0, 0, 0)
+        footer_layout.setSpacing(4)
+        self.stats_label = QLabel("—")
+        self.stats_label.setWordWrap(True)
+        self.stats_label.setStyleSheet("color: #e8eaf0; background: transparent;")
+        footer_layout.addWidget(self.stats_label)
+        legend_row = QHBoxLayout()
+        legend_row.setContentsMargins(0, 0, 0, 0)
+        legend_row.setSpacing(12)
+        self.legend_label = QLabel("")
+        self.legend_label.setWordWrap(True)
+        self.legend_label.setStyleSheet("color: #9aa3b2; background: transparent;")
+        self.dataset_label = QLabel("")
+        self.dataset_label.setTextFormat(Qt.PlainText)
+        self.dataset_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.dataset_label.setStyleSheet("color: #9aa3b2; background: transparent;")
+        self.dataset_label.setVisible(False)
+        legend_row.addWidget(self.legend_label, 1)
+        legend_row.addWidget(self.dataset_label)
+        footer_layout.addLayout(legend_row)
+        root.addWidget(self._footer_panel)
+        self.color_mode.currentIndexChanged.connect(self._on_appearance_changed)
+        self.palette_mode.currentIndexChanged.connect(self._on_appearance_changed)
+        self.scale_mode.currentIndexChanged.connect(self._on_scale_changed)
+        self.session_spin.valueChanged.connect(self._on_structure_changed)
+        self.gap_spin.valueChanged.connect(self._on_structure_changed)
+        self.burst_spin.valueChanged.connect(self._on_structure_changed)
+        self.zoom_slider.valueChanged.connect(self._on_zoom_slider)
+        self.position_slider.valueChanged.connect(self._on_position_slider)
+        self.sessions_check.toggled.connect(self._on_toggle)
+        self.gaps_check.toggled.connect(self._on_toggle)
+        self.bursts_check.toggled.connect(self._on_toggle)
+        self.hide_rejected_check.toggled.connect(self._on_toggle)
+
+    @staticmethod
+    def _extract_dir_name(path) -> str:
+        source_path = Path(path)
+        if source_path.name:
+            return source_path.name
+        try:
+            resolved = source_path.resolve()
+            if resolved.name:
+                return resolved.name
+        except OSError:
+            pass
+        return str(source_path)
+
+    def set_source_path(self, path) -> None:
+        """Racine du dataset dont le nom s'affiche sous la frise.
+
+        ``None`` efface ce nom et active le repli sur la galerie.
+        """
+        if path is None:
+            self._dataset_name = ""
+        else:
+            self._dataset_name = self._extract_dir_name(path)
+        self._refresh_dataset_label()
+
+    def set_dataset_name(self, name: str) -> None:
+        """Nom affiché sous la frise ; vide = repli sur la galerie."""
+        self._dataset_name = str(name or "").strip()
+        self._refresh_dataset_label()
+
+    def _resolved_dataset_name(self) -> str:
+        if self._dataset_name:
+            return self._dataset_name
+        window = self.window()
+        if window is not None and window is not self:
+            for gallery in window.findChildren(PhotoGalleryView):
+                source = getattr(gallery, "_source_path", None)
+                if source is not None:
+                    return self._extract_dir_name(source)
+        return ""
+
+    def _refresh_dataset_label(self) -> None:
+        name = self._resolved_dataset_name()
+        self.dataset_label.setText(name)
+        self.dataset_label.setVisible(bool(name))
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._refresh_dataset_label()
+
+    def _on_zoom_slider(self, value: int) -> None:
+        center = (self._view0 + self._view1) / 2.0
+        self._set_span(max(0.02, value / 100.0), center)
+
+    def _on_position_slider(self, value: int) -> None:
+        """Déplace la fenêtre à largeur fixe (bord gauche = valeur)."""
+        span = self._view1 - self._view0
+        start = (value / self._POSITION_STEPS) * max(0.0, 1.0 - span)
+        self._view0, self._view1 = start, start + span
+        self._canvas.update()
+
+    def _sync_position_slider(self) -> None:
+        """Reflète la fenêtre courante dans le curseur, sans réentrées."""
+        span = self._view1 - self._view0
+        movable = span < _FULL_SPAN_EPSILON
+        self.position_slider.setEnabled(movable)
+        self.position_slider.blockSignals(True)
+        if movable:
+            value = int(round(self._view0 / (1.0 - span) * self._POSITION_STEPS))
+            self.position_slider.setValue(max(0, min(self._POSITION_STEPS, value)))
+        else:
+            self.position_slider.setValue(0)
+        self.position_slider.blockSignals(False)
+
+    def _on_toggle(self, _checked: bool) -> None:
+        self._show_sessions = self.sessions_check.isChecked()
+        self._show_gaps = self.gaps_check.isChecked()
+        self._show_bursts = self.bursts_check.isChecked()
+        self._hide_rejected = self.hide_rejected_check.isChecked()
+        self._sync_selection()
+        self._refresh_text()
+        self._canvas.update()
+
+    def _on_appearance_changed(self, *_args) -> None:
+        self._refresh_text()
+        self._canvas.update()
+
+    def _on_scale_changed(self, *_args) -> None:
+        self._compute_positions()
+        self._canvas.update()
+
+    def _on_structure_changed(self, *_args) -> None:
+        self._sessions = []
+        self._gaps = []
+        self._bursts = []
+        self._compute_structure()
+        self._refresh_text()
+        self._canvas.update()
+
+    def set_model(self, proxy) -> None:
+        if self._proxy is not None:
+            for sig, slot in (
+                (self._proxy.modelReset, self._on_model_reset),
+                (self._proxy.rowsInserted, self._rebuild),
+                (self._proxy.rowsRemoved, self._rebuild),
+                (self._proxy.layoutChanged, self._rebuild),
+                (self._proxy.dataChanged, self._on_data_changed),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+        self._proxy = proxy
+        if proxy is not None:
+            proxy.modelReset.connect(self._on_model_reset)
+            proxy.rowsInserted.connect(self._rebuild)
+            proxy.rowsRemoved.connect(self._rebuild)
+            proxy.layoutChanged.connect(self._rebuild)
+            proxy.dataChanged.connect(self._on_data_changed)
+        self._on_model_reset()
+
+    def _on_model_reset(self, *_args) -> None:
+        previous_paths = set(self._by_path)
+        self._rebuild()
+        current_paths = set(self._by_path)
+        if not current_paths or current_paths.isdisjoint(previous_paths):
+            self.reset_view()
+
+    def _on_data_changed(self, top_left, bottom_right, _roles=()) -> None:
+        proxy = self._proxy
+        if proxy is None or proxy.rowCount() != len(self._entries) + len(self._undated):
+            self._rebuild()
+            return
+        model = proxy.sourceModel()
+        if model is None:
+            self._rebuild()
+            return
+        if not top_left.isValid() or not bottom_right.isValid():
+            start_row, end_row = 0, proxy.rowCount() - 1
+        else:
+            start_row = max(0, top_left.row())
+            end_row = min(proxy.rowCount() - 1, bottom_right.row())
+        for row in range(start_row, end_row + 1):
+            source = proxy.mapToSource(proxy.index(row, 0))
+            if not source.isValid():
+                self._rebuild()
+                return
+            record = model.record(source.row())
+            if record is None or record.relative_path not in self._by_path:
+                self._rebuild()
+                return
+            entry = self._by_path[record.relative_path]
+            if (
+                _photo_epoch(record) != entry["t"]
+                or (record.camera_label or "—") != (entry["record"].camera_label or "—")
+                or _focal_key(record) != _focal_key(entry["record"])
+            ):
+                self._rebuild()
+                return
+            entry["record"] = record
+            entry["status"] = model.status_code(record.relative_path)
+            entry["severity"] = _entry_severity(model, record.relative_path)
+        self._sync_selection()
+        self._refresh_text()
+        self._canvas.update()
+
+    def _rebuild(self, *_args) -> None:
+        self._canvas._hover = -1
+        self._canvas._cancel_interaction()
+        self._entries = []
+        self._undated = []
+        self._by_path = {}
+        self._sessions = []
+        self._gaps = []
+        self._bursts = []
+        proxy = self._proxy
+        if proxy is not None:
+            model = proxy.sourceModel()
+            if model is not None:
+                for row in range(proxy.rowCount()):
+                    source = proxy.mapToSource(proxy.index(row, 0))
+                    if not source.isValid():
+                        continue
+                    record = model.record(source.row())
+                    if record is None:
+                        continue
+                    epoch = _photo_epoch(record)
+                    item = {
+                        "row": row,
+                        "path": record.relative_path,
+                        "t": epoch,
+                        "record": record,
+                        "status": model.status_code(record.relative_path),
+                        "severity": _entry_severity(model, record.relative_path),
+                        "pos": 0.0,
+                    }
+                    self._by_path[record.relative_path] = item
+                    if epoch is None:
+                        self._undated.append(item)
+                    else:
+                        self._entries.append(item)
+        self._entries.sort(key=lambda e: (e["t"], e["path"]))
+        self._camera_counts = Counter(
+            (e["record"].camera_label or "—") for e in self._entries
+        )
+        self._focal_counts = Counter(_focal_key(e["record"]) for e in self._entries)
+        self._camera_keys = sorted(self._camera_counts)
+        self._focal_keys = sorted(self._focal_counts)
+        self._camera_index = {key: index for index, key in enumerate(self._camera_keys)}
+        self._focal_index = {key: index for index, key in enumerate(self._focal_keys)}
+        for entry in self._entries:
+            entry["cam_bucket"] = self._camera_index[entry["record"].camera_label or "—"]
+            entry["focal_bucket"] = self._focal_index[_focal_key(entry["record"])]
+        self._compute_positions()
+        self._recenter_if_no_entry_in_view()
+        self._compute_structure()
+        self._sync_selection(set(self._by_path))
+        self._refresh_text()
+        self._canvas.update()
+
+    def _recenter_if_no_entry_in_view(self) -> None:
+        """Recentre si aucune entrée datée ne tombe dans [view0, view1]."""
+        if not self._entries:
+            return
+        if any(
+            self._view0 - 1e-9 <= entry["pos"] <= self._view1 + 1e-9
+            for entry in self._entries
+        ):
+            return
+        self.reset_view()
+
+    def _compute_positions(self) -> None:
+        count = len(self._entries)
+        if count == 0:
+            return
+        if count == 1:
+            self._entries[0]["pos"] = 0.5
+            return
+        mode = self.scale_mode.currentData()
+        deltas = [
+            max(0.0, self._entries[i + 1]["t"] - self._entries[i]["t"])
+            for i in range(count - 1)
+        ]
+        weights = (
+            [d ** _COMPRESSED_EXPONENT for d in deltas]
+            if mode == "compressed"
+            else deltas
+        )
+        total = sum(weights)
+        if total <= 0:
+            # Cas dégénéré (toutes les dates identiques, Δt = 0 possible) :
+            # répartition régulière pour que les marques restent séparées.
+            # Ce n'est pas une échelle séquentielle offerte à l'utilisateur.
+            for index, entry in enumerate(self._entries):
+                entry["pos"] = index / (count - 1)
+            return
+        running = 0.0
+        self._entries[0]["pos"] = 0.0
+        for index, weight in enumerate(weights):
+            running += weight
+            self._entries[index + 1]["pos"] = min(1.0, running / total)
+
+    def _compute_structure(self) -> None:
+        """Détecte sessions, trous et rafales (au moins 3 photos par rafale).
+
+        Un trou est plafonné à la durée de session (au-delà : nouvelle
+        session) ; son seuil, facteur × médiane, a un plancher de 0,5 s.
+        """
+        entries = self._entries
+        if len(entries) < 2:
+            if entries:
+                self._sessions = [(0, 0)]
+            return
+        deltas = [
+            max(0.0, entries[i + 1]["t"] - entries[i]["t"])
+            for i in range(len(entries) - 1)
+        ]
+        session_seconds = float(self.session_spin.value()) * 60.0
+        start = 0
+        for index, delta in enumerate(deltas):
+            if delta > session_seconds:
+                self._sessions.append((start, index))
+                start = index + 1
+        self._sessions.append((start, len(entries) - 1))
+        positive = sorted(d for d in deltas if d > 0)
+        median = positive[len(positive) // 2] if positive else 0.0
+        threshold = max(_MIN_GAP_THRESHOLD_S, median * float(self.gap_spin.value()))
+        for index, delta in enumerate(deltas):
+            if threshold < delta <= session_seconds:
+                self._gaps.append((index, delta))
+        burst_seconds = float(self.burst_spin.value())
+        run_start = None
+        for index, delta in enumerate(deltas):
+            if delta <= burst_seconds:
+                if run_start is None:
+                    run_start = index
+            else:
+                if run_start is not None and index - run_start + 1 >= 3:
+                    self._bursts.append((run_start, index))
+                run_start = None
+        if run_start is not None and len(entries) - run_start >= 3:
+            self._bursts.append((run_start, len(entries) - 1))
+
+    def _palette(self) -> tuple:
+        return _TIMELINE_PALETTES.get(self.palette_mode.currentData(), _TIMELINE_PALETTES["Spectral"])
+
+    def _bucket(self, entry) -> int:
+        mode = self.color_mode.currentData()
+        if mode == "camera":
+            if "cam_bucket" in entry:
+                return entry["cam_bucket"]
+            key = entry["record"].camera_label or "—"
+            if key in self._camera_index:
+                return self._camera_index[key]
+            return self._camera_keys.index(key) if key in self._camera_keys else 0
+        if mode == "focal":
+            if "focal_bucket" in entry:
+                return entry["focal_bucket"]
+            key = _focal_key(entry["record"])
+            if key in self._focal_index:
+                return self._focal_index[key]
+            return self._focal_keys.index(key) if key in self._focal_keys else 0
+        return 0
+
+    def color_of(self, entry) -> str:
+        mode = self.color_mode.currentData()
+        if mode == "status":
+            return _TIMELINE_STATUS_COLORS.get(STATUS_GROUP_OF_CODE.get(entry["status"], ""), "#6b7280")
+        if mode == "severity":
+            return SEVERITY_COLORS.get(entry["severity"], "#9aa3b2")
+        if mode == "gps":
+            return "#4cc9f0" if entry["record"].has_gps else "#6b7280"
+        palette = self._palette()
+        return palette[self._bucket(entry) % len(palette)]
+
+    def draw_shape(self, painter: QPainter, x: float, y: float, entry, color: QColor, selected: bool) -> None:
+        mode = self.color_mode.currentData()
+        if mode in ("camera", "focal"):
+            shape = _TIMELINE_SHAPES[self._bucket(entry) % len(_TIMELINE_SHAPES)]
+        else:
+            shape = "dot"
+        size = 4.5 if selected else 3.2
+        painter.setPen(QPen(QColor("#ffffff") if selected else color.darker(120), 1))
+        painter.setBrush(color)
+        if shape == "square":
+            painter.drawRect(QRectF(x - size, y - size, size * 2, size * 2))
+        elif shape == "triangle":
+            path = QPainterPath()
+            path.moveTo(x, y - size)
+            path.lineTo(x + size, y + size)
+            path.lineTo(x - size, y + size)
+            path.closeSubpath()
+            painter.drawPath(path)
+        elif shape == "diamond":
+            path = QPainterPath()
+            path.moveTo(x, y - size)
+            path.lineTo(x + size, y)
+            path.lineTo(x, y + size)
+            path.lineTo(x - size, y)
+            path.closeSubpath()
+            painter.drawPath(path)
+        elif shape == "bar":
+            painter.drawRect(QRectF(x - size, y - size / 2, size * 2, size))
+        elif shape == "cross":
+            painter.drawLine(QPointF(x - size, y), QPointF(x + size, y))
+            painter.drawLine(QPointF(x, y - size), QPointF(x, y + size))
+        elif shape == "chevron":
+            painter.drawLine(QPointF(x - size, y + size), QPointF(x, y - size))
+            painter.drawLine(QPointF(x, y - size), QPointF(x + size, y + size))
+        elif shape == "circle":
+            painter.drawEllipse(QPointF(x, y), size, size)
+        else:
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(QPointF(x, y), size * 0.8, size * 0.8)
+
+    def tooltip_of(self, entry) -> str:
+        record = entry["record"]
+        moment = _fmt_local(entry["t"], "%d/%m/%Y %H:%M:%S")
+        focal = record.focal_length_mm
+        lines = [entry["path"], moment]
+        lines.append("Appareil : " + (record.camera_label or "—"))
+        lines.append("Focale : " + (f"{fr_number(focal, 1)} mm" if focal else "—"))
+        lines.append("Statut : " + display_status_label(entry["status"]))
+        return html.escape("\n".join(lines), quote=False)
+
+    def _refresh_text(self) -> None:
+        entries = self._entries
+        visible_count = (
+            sum(1 for e in entries if e["status"] != "rejected")
+            if self._hide_rejected
+            else len(entries)
+        )
+        if not entries:
+            self.stats_label.setText("Aucune photographie datée dans la vue courante.")
+            self.legend_label.setText("")
+            self._refresh_dataset_label()
+            return
+        span = entries[-1]["t"] - entries[0]["t"]
+        start = _fmt_local(entries[0]["t"], "%d/%m/%Y %H:%M")
+        end = _fmt_local(entries[-1]["t"], "%d/%m/%Y %H:%M")
+        rejected = sum(1 for e in entries if e["status"] == "rejected")
+        parts = [f"<b>{visible_count}</b> photo(s) affichée(s)"]
+        parts.append(f"<b>{len(self._sessions)}</b> session(s)")
+        parts.append(f"<span style='color:#fca5a5'><b>{len(self._gaps)}</b> trou(s)</span>")
+        parts.append(f"<span style='color:#fbbf24'><b>{len(self._bursts)}</b> rafale(s)</span>")
+        parts.append(f"<span style='color:#fca5a5'><b>{rejected}</b> rejetée(s)</span>")
+        if self._undated:
+            parts.append(f"<span style='color:#f59e0b'><b>{len(self._undated)}</b> sans date</span>")
+        parts.append(f"{start} → {end} ({_fmt_span(span)})")
+        self.stats_label.setText(" · ".join(parts))
+        mode = self.color_mode.currentData()
+        chips = []
+        if mode == "status":
+            for key, label in STATUS_GROUP_LABELS.items():
+                chips.append((label, _TIMELINE_STATUS_COLORS[key]))
+        elif mode == "severity":
+            for code in SEVERITY_ORDER:
+                chips.append((
+                    SEVERITY_LABELS.get(code, code),
+                    SEVERITY_COLORS.get(code, "#9aa3b2"),
+                ))
+        elif mode == "gps":
+            chips = [("GPS présent", "#4cc9f0"), ("Sans GPS", "#6b7280")]
+        elif mode == "camera":
+            palette = self._palette()
+            for index, name in enumerate(self._camera_keys):
+                count = self._camera_counts.get(name, 0)
+                chips.append((f"{name} ({count})", palette[index % len(palette)]))
+        elif mode == "focal":
+            palette = self._palette()
+            for index, value in enumerate(self._focal_keys):
+                count = self._focal_counts.get(value, 0)
+                label = f"{fr_number(value, 1)} mm ({count})" if value else f"inconnue ({count})"
+                chips.append((label, palette[index % len(palette)]))
+        self.legend_label.setText(
+            " &nbsp; ".join(
+                f"<span style='color:{html.escape(str(color), quote=True)}'>■</span> "
+                f"{html.escape(str(name))}"
+                for name, color in chips
+            )
+        )
+        self._refresh_dataset_label()
+
+    def _set_span(self, fraction: float, anchor: float) -> None:
+        fraction = max(0.02, min(1.0, fraction))
+        anchor = max(0.0, min(1.0, anchor))
+        ratio = (anchor - self._view0) / max(1e-9, self._view1 - self._view0)
+        start = anchor - ratio * fraction
+        end = start + fraction
+        if start < 0.0:
+            start, end = 0.0, fraction
+        if end > 1.0:
+            end, start = 1.0, max(0.0, 1.0 - fraction)
+        self._view0, self._view1 = start, end
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(int(round(fraction * 100)))
+        self.zoom_slider.blockSignals(False)
+        self._sync_position_slider()
+        self._canvas.update()
+
+    def zoom(self, factor: float, anchor: float) -> None:
+        self._set_span((self._view1 - self._view0) * factor, anchor)
+
+    def pan(self, delta: float) -> None:
+        span = self._view1 - self._view0
+        start = max(0.0, min(1.0 - span, self._view0 + delta))
+        self._view0, self._view1 = start, start + span
+        self._sync_position_slider()
+        self._canvas.update()
+
+    def reset_view(self) -> None:
+        self._set_span(1.0, 0.5)
+
+    def set_shared_selection(self, enabled: bool) -> None:
+        """Active le mode sélection partagée (purges de visibilité silencieuses)."""
+        self._shared_selection = bool(enabled)
+
+    def set_selected_paths(self, paths: Iterable[str]) -> None:
+        """Applique une sélection externe silencieuse (sous-ensemble affichable).
+
+        Seules les photographies datées, présentes dans le proxy courant et non
+        masquées par « Masquer rejetées » sont retenues ; aucun signal n'est émis.
+        """
+        available = {e["path"] for e in self._entries}
+        if self._hide_rejected:
+            available = {
+                path
+                for path in available
+                if self._by_path.get(path, {}).get("status") != "rejected"
+            }
+        selection = {path for path in paths if path in available}
+        if selection != self._selection:
+            self._selection = selection
+            self._canvas.update()
+
+    def selected_paths(self) -> list[str]:
+        if not self._selection:
+            return []
+        paths = [e["path"] for e in self._entries if e["path"] in self._selection]
+        paths.extend(e["path"] for e in self._undated if e["path"] in self._selection)
+        return paths
+
+    def select_path(self, path: str) -> bool:
+        """Sélectionne et centre une photographie datée sur la frise.
+
+        Révèle automatiquement la photo si « Masquer rejetées » la masque.
+        Retourne False si le chemin est inconnu ou sans date.
+        """
+        entry = self._by_path.get(path)
+        if entry is None or entry.get("t") is None:
+            return False
+        if self._hide_rejected and entry.get("status") == "rejected":
+            self.hide_rejected_check.setChecked(False)
+        self._selection = {path}
+        current_center = (self._view0 + self._view1) / 2.0
+        self.pan(entry["pos"] - current_center)
+        self.photoSelected.emit(path)
+        self.selectionChanged.emit(self.selected_paths())
+        return True
+
+    def _sync_selection(self, known: set[str] | None = None) -> None:
+        previous = set(self._selection)
+        if known is not None:
+            self._selection &= known
+        if self._hide_rejected:
+            self._selection = {
+                path for path in self._selection
+                if self._by_path.get(path, {}).get("status") != "rejected"
+            }
+        if self._selection != previous and not self._shared_selection:
+            self.selectionChanged.emit(self.selected_paths())
+
+    def select_entry(self, index: int, additive: bool) -> None:
+        """Sélectionne ou désélectionne la marque d'index donné.
+
+        Clic simple : une photographie non sélectionnée, ou l'une des
+        photographies d'une sélection multiple, devient l'unique photographie
+        sélectionnée ; cliquer sur l'unique photographie déjà sélectionnée la
+        désélectionne. ``additive`` (Ctrl+clic) ajoute ou retire la
+        photographie sans modifier les autres.
+
+        L'index vient du canvas, recalculé à chaque _rebuild : un index
+        périmé (entrées retirées entre-temps) est ignoré sans lever
+        IndexError.
+        """
+        if not 0 <= index < len(self._entries):
+            return
+        entry = self._entries[index]
+        if self._hide_rejected and entry["status"] == "rejected":
+            return
+        path = entry["path"]
+        if additive:
+            if path in self._selection:
+                self._selection.discard(path)
+            else:
+                self._selection.add(path)
+        elif self._selection == {path}:
+            self._selection.clear()
+        else:
+            self._selection = {path}
+        self._canvas.update()
+        self.photoSelected.emit(path)
+        self.selectionChanged.emit(self.selected_paths())
+
+    def select_range(self, x0: float, x1: float, additive: bool) -> None:
+        if not additive:
+            self._selection = set()
+        entries = self._entries
+        if entries and self._canvas._plot.width() > 0:
+            p0 = self._canvas._pos_of(min(x0, x1)) - 1e-9
+            p1 = self._canvas._pos_of(max(x0, x1)) + 1e-9
+            lo = bisect_left(entries, p0, key=lambda e: e["pos"])
+            hi = bisect_right(entries, p1, key=lambda e: e["pos"])
+            subset = entries[lo:hi]
+        else:
+            subset = entries
+        for entry in subset:
+            if self._hide_rejected and entry["status"] == "rejected":
+                continue
+            px = self._canvas._x_of(entry["pos"])
+            if x0 <= px <= x1:
+                self._selection.add(entry["path"])
+        self._canvas.update()
+        self.selectionChanged.emit(self.selected_paths())
+
+    def clear_selection(self) -> None:
+        self._selection = set()
+        self._canvas.update()
+
+    def show_context_menu(self, index: int, global_position) -> None:
+        if 0 <= index < len(self._entries):
+            entry = self._entries[index]
+            if not (self._hide_rejected and entry["status"] == "rejected"):
+                if entry["path"] not in self._selection:
+                    self._selection = {entry["path"]}
+                    self._canvas.update()
+                    self.photoSelected.emit(entry["path"])
+                    self.selectionChanged.emit(self.selected_paths())
+        paths = self.selected_paths()
+        statuses = [
+            self._by_path[path].get("status") for path in paths if path in self._by_path
+        ]
+        has_rejected = any(status == "rejected" for status in statuses)
+        has_not_rejected = any(status != "rejected" for status in statuses)
+        suffix = f" ({len(paths)})"
+        menu = QMenu(self)
+        try:
+            menu.setStyleSheet(CONTEXT_MENU_QSS)
+            reject_action = None
+            keep_action = None
+            lock_reason = model_lock_reason(self._proxy)
+            if has_not_rejected:
+                if lock_reason is not None and lock_reason != LOCK_REASON_DUPLICATES:
+                    reject_action = menu.addAction(lock_reason_menu_label(lock_reason))
+                    reject_action.setEnabled(False)
+                    reject_action.setToolTip(lock_reason_tooltip(lock_reason))
+                else:
+                    reject_action = menu.addAction(f"Rejeter la sélection{suffix}")
+                    reject_action.setEnabled(lock_reason is None)
+                    if lock_reason is not None:
+                        reject_action.setToolTip(lock_reason_tooltip(lock_reason))
+            if has_rejected:
+                keep_action = menu.addAction(f"Conserver la sélection{suffix}")
+                if lock_reason is not None and lock_reason != LOCK_REASON_DUPLICATES:
+                    keep_action.setEnabled(False)
+                    keep_action.setToolTip(lock_reason_tooltip(lock_reason))
+            if reject_action is not None or keep_action is not None:
+                menu.addSeparator()
+            table_action = None
+            gallery_action = None
+            gps_action = None
+            if len(paths) == 1:
+                table_action = menu.addAction("Afficher dans le tableau")
+                gallery_action = menu.addAction("Afficher dans la galerie")
+                gps_action = menu.addAction("Localiser dans la carte GPS")
+                record = self._by_path[paths[0]].get("record")
+                gps = getattr(record, "gps", None)
+                if not (
+                    getattr(record, "has_gps", False)
+                    and gps is not None
+                    and is_valid_lat_lon(gps.latitude, gps.longitude)
+                ):
+                    gps_action.setEnabled(False)
+                    gps_action.setToolTip(
+                        "Photographie sans coordonnées GPS exploitables : "
+                        "absente de la carte GPS"
+                    )
+            zoom_action = menu.addAction("Recentrer la frise")
+            chosen = menu.exec(global_position)
+            valid_paths = [p for p in paths if p in self._by_path]
+            if reject_action is not None and chosen is reject_action and valid_paths:
+                self.rejectionRequested.emit(valid_paths, True)
+            elif keep_action is not None and chosen is keep_action and valid_paths:
+                self.rejectionRequested.emit(valid_paths, False)
+            elif table_action is not None and chosen is table_action and valid_paths:
+                self.showInTableRequested.emit(valid_paths[0])
+            elif gallery_action is not None and chosen is gallery_action and valid_paths:
+                self.showInGalleryRequested.emit(valid_paths[0])
+            elif gps_action is not None and chosen is gps_action and valid_paths:
+                self.showInGpsMapRequested.emit(valid_paths[0])
+            elif chosen is zoom_action:
+                self.reset_view()
+        finally:
+            menu.deleteLater()
+
+    def _default_export_path(self) -> str:
+        candidates = (
+            self._last_export_dir,
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation),
+            QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation),
+            QDir.homePath(),
+            str(Path.home()),
+        )
+        for folder in candidates:
+            if folder and Path(folder).is_dir():
+                return str(Path(folder) / "frise_temporelle.png")
+        return "frise_temporelle.png"
+
+    def export_png(self) -> None:
+        self._refresh_dataset_label()
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "Exporter la frise temporelle",
+            self._default_export_path(),
+            "Image PNG (*.png)",
+        )
+        if not target:
+            return
+        target_path = Path(target)
+        if target_path.suffix.lower() != ".png":
+            name = target_path.name.rstrip(".")
+            if not name:
+                QMessageBox.warning(self, "Export impossible", "Nom de fichier invalide.")
+                return
+            target_path = target_path.with_name(f"{name}.png")
+        target = str(target_path)
+
+        pad = 12
+        gap = 8
+        root_layout = self.layout()
+        if root_layout is not None:
+            root_layout.activate()
+        canvas_size = self._canvas.size()
+        if not canvas_size.isValid() or canvas_size.width() <= 0 or canvas_size.height() <= 0:
+            hint = self._canvas.sizeHint()
+            canvas_size = QSize(max(640, hint.width()), max(280, hint.height()))
+            self._canvas.resize(canvas_size)
+        footer_layout = self._footer_panel.layout()
+        if footer_layout is not None:
+            footer_layout.activate()
+        if (
+            self._footer_panel.isVisible()
+            and self._footer_panel.width() == canvas_size.width()
+            and self._footer_panel.height() > 0
+        ):
+            footer_size = self._footer_panel.size()
+        else:
+            w = canvas_size.width()
+            h = (
+                self._footer_panel.heightForWidth(w)
+                if self._footer_panel.hasHeightForWidth()
+                else self._footer_panel.sizeHint().height()
+            )
+            if h <= 0:
+                h = self._footer_panel.sizeHint().height()
+            footer_size = QSize(w, max(1, h))
+            self._footer_panel.resize(footer_size)
+            if footer_layout is not None:
+                footer_layout.activate()
+
+        total_size = QSize(
+            canvas_size.width() + 2 * pad,
+            canvas_size.height() + gap + footer_size.height() + 2 * pad,
+        )
+        scale = 2
+        image = QImage(
+            QSize(total_size.width() * scale, total_size.height() * scale),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        if image.isNull():
+            QMessageBox.warning(
+                self,
+                "Export impossible",
+                "Mémoire insuffisante pour générer l'image.",
+            )
+            return
+        image.setDevicePixelRatio(float(scale))
+        image.fill(QColor("#12141a"))
+
+        with _painter_scope(image) as painter:
+            if painter.isActive():
+                painter.translate(pad, pad)
+                self._canvas.render(painter, QPoint(0, 0))
+
+        with _painter_scope(image) as painter:
+            if painter.isActive():
+                painter.translate(pad, pad + canvas_size.height() + gap)
+                self._footer_panel.render(
+                    painter, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawChildren
+                )
+
+        if self.isVisible() and root_layout is not None:
+            root_layout.activate()
+
+        try:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # L'écriture juste après signalera l'erreur éventuelle.
+
+        writer = QImageWriter(target, QByteArray(b"PNG"))
+        if writer.write(image):
+            self._last_export_dir = str(target_path.parent)
+            QMessageBox.information(
+                self,
+                "Frise exportée",
+                "La frise temporelle a été exportée vers :\n" + target,
+            )
+        else:
+            detail = writer.errorString()
+            message = "L'image n'a pas pu être écrite à cet emplacement."
+            if detail:
+                message += f"\n\nDétail : {detail}"
+            QMessageBox.warning(self, "Export impossible", message)
