@@ -109,6 +109,11 @@ def _isolate_global_state():
         with launcher._CREATION_LOCKS_GUARD:
             launcher._CREATION_LOCKS.clear()
 
+    # 5. Cache de pré-calcul de fin d'analyse (faible-référencé, vidé par propreté).
+    precompute_mod = sys.modules.get("gui.report_precompute")
+    if precompute_mod is not None:
+        precompute_mod.clear_precompute_cache()
+
 
 # ---------------------------------------------------------------------------
 # Configuration et fichiers synthétiques sur disque
@@ -224,6 +229,7 @@ class FakeStayOpenProcess:
     default_stderr: str = ""
     commands: list[list[str]] = field(default_factory=list)
     _running: bool = False
+    _json_client: Any = field(default=None, repr=False)
     _queue: deque[Any] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -275,6 +281,20 @@ class FakeStayOpenProcess:
         self.commands.append(cmd)
         if cancel_check is not None:
             cancel_check()
+
+        if self._json_client is not None and "-json" in cmd:
+            import json
+
+            tail = cmd[cmd.index("-n") + 1 :] if "-n" in cmd else cmd[3:]
+            extra_args = tuple(a for a in tail if a.startswith("-"))
+            path_strs = [a for a in tail if not a.startswith("-")]
+            paths = [Path(p) for p in path_strs]
+            try:
+                payload = self._json_client.read_json_batch(paths, extra_args=extra_args)
+            except BaseException:
+                self._running = False
+                raise
+            return StayOpenResult(output=json.dumps(payload), stderr="")
 
         outcome: Any
         if self.handler is not None:
@@ -336,16 +356,18 @@ class FakeExifToolClient:
             results.append(payload)
         return results
 
-    def stay_open(self) -> Any:
+    def stay_open(self, timeout_seconds: float | None = None) -> Any:
+        del timeout_seconds
         if not self.available:
             from core.exceptions import ExifToolError
 
             raise ExifToolError("ExifTool indisponible (fake).")
-        session = (
-            self.stay_open_factory()
-            if self.stay_open_factory is not None
-            else FakeStayOpenProcess()
-        )
+        if self.stay_open_factory is not None:
+            session = self.stay_open_factory()
+            if isinstance(session, FakeStayOpenProcess) and session._json_client is None:
+                session._json_client = self
+        else:
+            session = FakeStayOpenProcess(_json_client=self)
         self.stay_open_sessions.append(session)
         return session
 
@@ -483,6 +505,16 @@ def make_main_window(
             )
         if not detect_metashape:
             monkeypatch.setattr(MetashapePanel, "detect", lambda self: None)
+        # La ligne « Cette machine » ne doit jamais lancer de thread ni de processus
+        # réel dans les tests (son affichage et sa logique ont leurs tests dédiés).
+        monkeypatch.setattr(
+            MetashapePanel, "preload_machine_info", lambda self: None
+        )
+        monkeypatch.setattr(
+            MetashapePanel,
+            "refresh_machine_info",
+            lambda self, **_kw: None,
+        )
         window = MainWindow(cfg)
         created.append(window)
         return window

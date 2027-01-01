@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -19,22 +19,38 @@ from PySide6.QtCore import (
     QSortFilterProxyModel,
     Qt,
 )
-from PySide6.QtGui import QFocusEvent, QImage, QImageWriter, QMouseEvent, QWheelEvent
+from PySide6.QtGui import (
+    QFocusEvent,
+    QFontMetrics,
+    QImage,
+    QImageWriter,
+    QMouseEvent,
+    QWheelEvent,
+)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMenu, QVBoxLayout, QWidget
 
 import gui.timeline_view as tv_mod
 from core.models import GpsState, PhotoStatus
+from core.time_range import AWARE_BASE, NAIVE_BASE, temporal_axis_seconds
 from gui.results_view import PhotoFilterProxy, PhotoTableModel
 from gui.timeline_view import (
     PhotoTimelineView,
+    _entry_moment_text,
     _entry_severity,
-    _fmt_local,
+    _fmt_axis,
     _fmt_span,
     _fmt_tick,
+    _fmt_time_span,
     _focal_key,
     _painter_scope,
-    _photo_epoch,
+    _photo_time,
+    _session_band_label,
+)
+from gui.ui_helpers import (
+    _COMBO_POPUP_MARGIN,
+    _COMBO_POPUP_MAX_WIDTH,
+    _CompactPopupComboBox,
 )
 from tests.factories import make_dated_photos, make_gps, make_photo, make_report
 
@@ -227,17 +243,17 @@ class TestTimelineHelpers:
     @pytest.mark.parametrize(
         ("seconds", "expected"),
         [
-            (0, "0.0 s"),
-            (12.34, "12.3 s"),
-            (89.99, "90.0 s"),
+            (0, "0 s"),
+            (12.34, "12 s"),
+            (89.99, "89 s"),
             (90, "2 min"),
-            (3590, "59 min"),
-            (3599, "59 min"),
-            (3600, "1 h 00"),
+            (3590, "1 h"),
+            (3599, "1 h"),
+            (3600, "1 h"),
             (3661, "1 h 01"),
-            (172799, "47 h 59"),
-            (172800, "2.0 j"),
-            (-5, "0.0 s"),
+            (172799, "48 h"),
+            (172800, "48 h"),
+            (-5, "0 s"),
             (float("nan"), "—"),
             (float("inf"), "—"),
             ("abc", "—"),
@@ -246,31 +262,145 @@ class TestTimelineHelpers:
     def test_fmt_span(self, seconds: Any, expected: str) -> None:
         assert _fmt_span(seconds) == expected
 
-    def test_fmt_local_protects_aberrant_dates(self) -> None:
-        assert _fmt_local(0, "%Y") == datetime.fromtimestamp(0).strftime("%Y")
-        assert _fmt_local(10**20, "%Y") == "—"
+    def test_session_band_label_includes_total_sessions(self) -> None:
+        assert _session_band_label(1, 78, 5) == (
+            "Session 1  ·  78 photos  ·  Total 5 sessions"
+        )
+        assert _session_band_label(2, 1, 2) == (
+            "Session 2  ·  1 photo  ·  Total 2 sessions"
+        )
+        assert _session_band_label(1, 1, 1) == (
+            "Session 1  ·  1 photo  ·  Total 1 session"
+        )
 
-    def test_fmt_tick_scales(self) -> None:
-        epoch = datetime(2026, 1, 1, 12, 30, 45).timestamp()
-        assert _fmt_tick(epoch, 60) == datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
-        assert _fmt_tick(epoch, 600) == datetime.fromtimestamp(epoch).strftime("%H:%M")
-        assert _fmt_tick(epoch, 200_000) == datetime.fromtimestamp(epoch).strftime("%d/%m %H:%M")
-        assert _fmt_tick(epoch, 5_000_000) == datetime.fromtimestamp(epoch).strftime("%d/%m/%y")
+    @pytest.mark.parametrize(
+        ("start", "end", "aware", "expected"),
+        [
+            (
+                datetime(2018, 7, 1, 17, 41),
+                datetime(2018, 7, 1, 17, 41),
+                False,
+                "01/07/2018 17:41",
+            ),
+            (
+                datetime(2026, 5, 16, 11, 41, 12, 200000),
+                datetime(2026, 5, 16, 11, 41, 12, 700000),
+                False,
+                "16/05/2026 11:41",
+            ),
+            (
+                datetime(2026, 5, 16, 11, 41, 12),
+                datetime(2026, 5, 16, 11, 41, 48),
+                False,
+                "16/05/2026 11:41:12 → 11:41:48 (36 s)",
+            ),
+            (
+                datetime(2026, 5, 16, 11, 41),
+                datetime(2026, 5, 16, 14, 26),
+                False,
+                "16/05/2026 11:41 → 14:26 (2 h 45)",
+            ),
+            (
+                datetime(2026, 5, 16, 23, 59, 30),
+                datetime(2026, 5, 17, 0, 0, 10),
+                False,
+                "16/05/2026 23:59:30 → 17/05 00:00:10 (40 s)",
+            ),
+            (
+                datetime(2026, 5, 16, 23, 0),
+                datetime(2026, 5, 17, 1, 0),
+                False,
+                "16/05/2026 23:00 → 17/05 01:00 (2 h)",
+            ),
+            (
+                datetime(2026, 5, 16, 10, 0),
+                datetime(2026, 5, 18, 10, 0),
+                False,
+                "16/05/2026 → 18/05/2026 (2 j)",
+            ),
+            (
+                datetime(2026, 1, 1, 10, 0),
+                datetime(2026, 3, 31, 10, 0),
+                False,
+                "01/01/2026 → 31/03/2026",
+            ),
+            (
+                datetime(2026, 6, 1, 8, 0, tzinfo=UTC),
+                datetime(2026, 6, 1, 8, 0, tzinfo=UTC),
+                True,
+                "01/06/2026 08:00 UTC",
+            ),
+            (
+                datetime(2026, 5, 16, 11, 41, 12, tzinfo=UTC),
+                datetime(2026, 5, 16, 11, 41, 48, tzinfo=UTC),
+                True,
+                "16/05/2026 11:41:12 → 11:41:48 UTC (36 s)",
+            ),
+        ],
+    )
+    def test_fmt_time_span_aligned_with_time_range_card(
+        self, start: datetime, end: datetime, aware: bool, expected: str
+    ) -> None:
+        # Les coordonnées d'axe sont des secondes epoch (heure murale pour le naïf).
+        assert _fmt_time_span(
+            temporal_axis_seconds(start), temporal_axis_seconds(end), aware=aware
+        ) == expected
 
-    def test_photo_epoch_supports_several_representations_and_rejects_invalid(self) -> None:
-        moment = datetime(2026, 1, 1, 10, 0, 0)
-        assert _photo_epoch(make_photo(datetime_original=moment)) == moment.timestamp()
-        assert _photo_epoch(make_photo(datetime_original=None)) is None
-        assert _photo_epoch(make_photo(datetime_original=True)) is None
-        assert _photo_epoch(make_photo(datetime_original="2026-01-01T10:00:00")) == moment.timestamp()
-        assert _photo_epoch(
-            make_photo(datetime_original="2026-01-01T10:00:00Z")
-        ) == datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC).timestamp()
-        assert _photo_epoch(make_photo(datetime_original="pas une date")) is None
-        assert _photo_epoch(make_photo(datetime_original=12.5)) == 12.5
-        assert _photo_epoch(make_photo(datetime_original=10)) == 10.0
-        assert _photo_epoch(make_photo(datetime_original=float("nan"))) is None
-        assert _photo_epoch(make_photo(datetime_original=float("inf"))) is None
+    def test_fmt_time_span_protects_invalid_bounds(self) -> None:
+        assert _fmt_time_span(float("nan"), 0.0) == "—"
+        assert _fmt_time_span(0.0, 10**20, aware=True) == "—"
+
+    def test_fmt_axis_protects_aberrant_dates_and_uses_utc(self) -> None:
+        assert _fmt_axis(0, "%Y") == "1970"
+        assert _fmt_axis(float("nan"), "%Y") == "—"
+        assert _fmt_axis(float("inf"), "%Y") == "—"
+        assert _fmt_axis(10**20, "%Y") == "—"
+
+    def test_fmt_tick_scales_and_utc_suffix(self) -> None:
+        moment = datetime(2026, 1, 1, 12, 30, 45)
+        epoch = temporal_axis_seconds(moment)
+        assert _fmt_tick(epoch, 60) == "12:30:45"
+        assert _fmt_tick(epoch, 600) == "12:30"
+        assert _fmt_tick(epoch, 200_000) == "01/01 12:30"
+        assert _fmt_tick(epoch, 5_000_000) == "01/01/26"
+        assert _fmt_tick(epoch, 60, aware=True) == "12:30:45 UTC"
+        assert _fmt_tick(10**20, 60, aware=True) == "—"
+
+    def test_photo_time_separates_naive_wall_clock_and_aware_utc(self) -> None:
+        naive_moment = datetime(2026, 1, 1, 10, 0, 0)
+        aware_moment = datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)
+        plus2_moment = datetime(
+            2026, 1, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=2))
+        )
+        naive_event = _photo_time(make_photo(datetime_original=naive_moment))
+        assert naive_event == (NAIVE_BASE, temporal_axis_seconds(naive_moment))
+        assert naive_event is not None
+        assert naive_event[1] == (naive_moment - datetime(1970, 1, 1)).total_seconds()
+        aware_event = _photo_time(make_photo(datetime_original=plus2_moment))
+        assert aware_event == (AWARE_BASE, temporal_axis_seconds(aware_moment))
+        # SubSecTimeOriginal intégré, fuseau conservé.
+        assert _photo_time(
+            make_photo(datetime_original=naive_moment, subsec="250000")
+        ) == (
+            NAIVE_BASE,
+            temporal_axis_seconds(naive_moment.replace(microsecond=250000)),
+        )
+        # Représentations tolérées par héritage.
+        assert _photo_time(make_photo(datetime_original=None)) is None
+        assert _photo_time(make_photo(datetime_original=True)) is None
+        assert _photo_time(make_photo(datetime_original="2026-01-01T10:00:00")) == (
+            NAIVE_BASE,
+            temporal_axis_seconds(naive_moment),
+        )
+        assert _photo_time(make_photo(datetime_original="2026-01-01T10:00:00Z")) == (
+            AWARE_BASE,
+            temporal_axis_seconds(aware_moment),
+        )
+        assert _photo_time(make_photo(datetime_original="pas une date")) is None
+        assert _photo_time(make_photo(datetime_original=12.5)) == (AWARE_BASE, 12.5)
+        assert _photo_time(make_photo(datetime_original=10)) == (AWARE_BASE, 10.0)
+        assert _photo_time(make_photo(datetime_original=float("nan"))) is None
+        assert _photo_time(make_photo(datetime_original=float("inf"))) is None
 
         class _BadStamp:
             def timestamp(self) -> float:
@@ -280,8 +410,8 @@ class TestTimelineHelpers:
             def timestamp(self) -> float:
                 return float("inf")
 
-        assert _photo_epoch(make_photo(datetime_original=_BadStamp())) is None
-        assert _photo_epoch(make_photo(datetime_original=_InfStamp())) is None
+        assert _photo_time(make_photo(datetime_original=_BadStamp())) is None
+        assert _photo_time(make_photo(datetime_original=_InfStamp())) is None
 
     def test_focal_key_and_entry_severity_resolution(self) -> None:
         assert _focal_key(make_photo("a.jpg", focal_length_mm=None)) == 0.0
@@ -472,9 +602,8 @@ def test_filter_to_single_photo_outside_zoomed_window_recenters(make_timeline) -
 
 def test_structure_detects_sessions_gaps_and_bursts(make_timeline) -> None:
     t0 = datetime(2026, 6, 1, 10, 0, 0)
-    # Session 1 : rafale (0, 0.5, 1.0 s), régulier (3, 5 s), puis trou de 20 s.
-    # Rupture de session à 1200 s (> 15 min = 900 s).
-    # Session 2 : paire isolée (1225, 1230), puis rafale de 3 en fin de frise (1235, 1236, 1236.8).
+    # Médiane haute des écarts = 2.0 s -> seuil adaptatif initial = max(30 min, 8 s) = 30 min.
+    # Avec 30 min : une seule session, deux trous (20 s et 1200 s) et deux rafales.
     offsets = (
         0.0, 0.5, 1.0,
         3.0, 5.0,
@@ -487,11 +616,21 @@ def test_structure_detects_sessions_gaps_and_bursts(make_timeline) -> None:
         for i, sec in enumerate(offsets)
     ) + (make_photo("undated.jpg", datetime_original=None),)
     view = make_timeline(_FakeFilterProxy(_FakeTableModel(photos)))
+    assert view.session_spin.value() == 30
+    assert view._sessions == [(0, 10)]
+    assert len(view._gaps) == 2
+    assert view._gaps[0][0] == 4
+    assert view._gaps[0][1] == pytest.approx(20.0)
+    assert view._gaps[1][0] == 5
+    assert view._gaps[1][1] == pytest.approx(1200.0)
+    assert view._bursts == [(0, 2), (8, 10)]
+
+    # Ramener session_spin à 15 min coupe la session à 1200 s et ne laisse qu'un trou.
+    view.session_spin.setValue(15)
     assert view._sessions == [(0, 5), (6, 10)]
     assert len(view._gaps) == 1
     assert view._gaps[0][0] == 4
     assert view._gaps[0][1] == pytest.approx(20.0)
-    assert view._bursts == [(0, 2), (8, 10)]
 
     stats = view.stats_label.text()
     assert "11</b> photo(s) affichée(s)" in stats
@@ -506,12 +645,583 @@ def test_structure_detects_sessions_gaps_and_bursts(make_timeline) -> None:
     assert len(view._gaps) == 2
 
 
+def _session_items(view: PhotoTimelineView) -> list[str]:
+    return [view.session_mode.itemText(i) for i in range(view.session_mode.count())]
+
+
+def _two_session_photos() -> tuple[Any, ...]:
+    t0 = datetime(2026, 6, 1, 10, 0, 0)
+    offsets = (
+        0.0, 0.5, 1.0,
+        3.0, 5.0,
+        25.0,
+        1225.0, 1230.0,
+        1235.0, 1236.0, 1236.8,
+    )
+    return tuple(
+        make_photo(f"p{i:02d}.jpg", datetime_original=t0 + timedelta(seconds=sec))
+        for i, sec in enumerate(offsets)
+    )
+
+
+def test_session_view_isolates_single_session_and_restores_all(make_timeline) -> None:
+    view = make_timeline(_FakeFilterProxy(_FakeTableModel(_two_session_photos())))
+    view.session_spin.setValue(15)
+    assert view._sessions == [(0, 5), (6, 10)]
+    assert _session_items(view) == [
+        "Session : Toutes",
+        "Session : 1  (6)",
+        "Session : 2  (5)",
+    ]
+    assert view.session_mode.currentData() == -1
+    assert view._selected_session is None
+
+    # Isolation de la session 2 : axe recalé sur ses 5 photos et sa structure.
+    view.session_mode.setCurrentIndex(view.session_mode.findData(1))
+    assert view._selected_session == 1
+    assert view.session_mode.currentText() == "Session : 2  (5)"
+    assert [e["path"] for e in view._entries] == [f"p{i:02d}.jpg" for i in range(6, 11)]
+    assert view._sessions == [(0, 4)]
+    assert view._session_numbers == [2]
+    assert view._gaps == []
+    assert view._bursts == [(2, 4)]
+    assert view._entries[0]["pos"] == pytest.approx(0.0)
+    assert view._entries[-1]["pos"] == pytest.approx(1.0)
+    stats = view.stats_label.text()
+    assert "5</b> photo(s) affichée(s)" in stats
+    assert "<b>Session 2</b>" in stats
+    assert "1</b> rafale(s)" in stats
+    assert "session(s)" not in stats
+
+    # Isolation de la session 1 : trou et rafale internes conservés.
+    view.session_mode.setCurrentIndex(view.session_mode.findData(0))
+    assert view._selected_session == 0
+    assert view.session_mode.currentText() == "Session : 1  (6)"
+    assert [e["path"] for e in view._entries] == [f"p{i:02d}.jpg" for i in range(6)]
+    assert view._sessions == [(0, 5)]
+    assert view._session_numbers == [1]
+    assert view._gaps == [(4, pytest.approx(20.0))]
+    assert view._bursts == [(0, 2)]
+    assert "<b>Session 1</b>" in view.stats_label.text()
+
+    # Retour à toutes les sessions : structure complète et zoom réinitialisé.
+    view.zoom(0.5, 0.5)
+    view.session_mode.setCurrentIndex(view.session_mode.findData(-1))
+    assert view._selected_session is None
+    assert view.session_mode.currentText() == "Session : Toutes"
+    assert len(view._entries) == 11
+    assert view._sessions == [(0, 5), (6, 10)]
+    assert view._session_numbers == [1, 2]
+    assert view._gaps == [(4, pytest.approx(20.0))]
+    assert view._bursts == [(0, 2), (8, 10)]
+    assert (view._view0, view._view1) == (0.0, 1.0)
+    stats = view.stats_label.text()
+    assert "11</b> photo(s) affichée(s)" in stats
+    assert "2</b> session(s)" in stats
+
+
+def test_session_view_falls_back_and_resets_on_base_change(make_timeline) -> None:
+    view = make_timeline(_FakeFilterProxy(_FakeTableModel(_two_session_photos())))
+    view.session_spin.setValue(15)
+    view.session_mode.setCurrentIndex(view.session_mode.findData(1))
+    assert view._selected_session == 1
+
+    # Fusion des deux sessions par le seuil : la session 2 disparaît -> Toutes.
+    view.session_spin.setValue(25)
+    assert view._selected_session is None
+    assert view.session_mode.currentData() == -1
+    assert _session_items(view) == ["Session : Toutes", "Session : 1  (11)"]
+    assert len(view._entries) == 11
+
+    # Masquage de toutes les photos de la session sélectionnée -> Toutes.
+    view.session_spin.setValue(15)
+    view.session_mode.setCurrentIndex(view.session_mode.findData(1))
+    assert view._selected_session == 1
+    proxy = cast(_FakeFilterProxy, view._proxy)
+    proxy.hidden_paths = {f"p{i:02d}.jpg" for i in range(6, 11)}
+    proxy.invalidate()
+    assert view._selected_session is None
+    assert _session_items(view) == ["Session : Toutes", "Session : 1  (6)"]
+    assert [e["path"] for e in view._entries] == [f"p{i:02d}.jpg" for i in range(6)]
+    proxy.hidden_paths = set()
+    proxy.invalidate()
+
+    # Changement de base temporelle : la session sélectionnée est abandonnée.
+    naive_t0 = datetime(2026, 6, 1, 10, 0, 0)
+    aware_t0 = datetime(2026, 6, 1, 8, 0, 0, tzinfo=UTC)
+    mixed = (
+        make_photo("n0.jpg", datetime_original=naive_t0),
+        make_photo("n1.jpg", datetime_original=naive_t0 + timedelta(minutes=1)),
+        make_photo("n2.jpg", datetime_original=naive_t0 + timedelta(hours=3)),
+        make_photo("a0.jpg", datetime_original=aware_t0),
+        make_photo("a1.jpg", datetime_original=aware_t0 + timedelta(minutes=1)),
+    )
+    mixed_view = make_timeline(_FakeFilterProxy(_FakeTableModel(mixed)))
+    assert mixed_view._active_base == NAIVE_BASE
+    mixed_view.session_spin.setValue(30)
+    assert _session_items(mixed_view) == [
+        "Session : Toutes",
+        "Session : 1  (2)",
+        "Session : 2  (1)",
+    ]
+    mixed_view.session_mode.setCurrentIndex(mixed_view.session_mode.findData(1))
+    assert mixed_view._selected_session == 1
+    mixed_view.base_mode.setCurrentIndex(mixed_view.base_mode.findData(AWARE_BASE))
+    assert mixed_view._active_base == AWARE_BASE
+    assert mixed_view._selected_session is None
+    assert mixed_view.session_mode.currentData() == -1
+    assert _session_items(mixed_view) == [
+        "Session : Toutes",
+        "Session : 1  (2)",
+    ]
+
+
+def test_session_view_selection_and_select_path_auto_switch(make_timeline) -> None:
+    view = make_timeline(_FakeFilterProxy(_FakeTableModel(_two_session_photos())))
+    view.session_spin.setValue(15)
+    view.set_shared_selection(True)
+    events: list[list[str]] = []
+    view.selectionChanged.connect(events.append)
+
+    view.set_selected_paths(["p00.jpg", "p08.jpg"])
+    assert view.selected_paths() == ["p00.jpg", "p08.jpg"]
+    view.session_mode.setCurrentIndex(view.session_mode.findData(0))
+    assert view.selected_paths() == ["p00.jpg"]
+    view.session_mode.setCurrentIndex(view.session_mode.findData(1))
+    assert view.selected_paths() == ["p08.jpg"]
+    assert events == []
+    view.session_mode.setCurrentIndex(view.session_mode.findData(-1))
+    assert view.selected_paths() == ["p00.jpg", "p08.jpg"]
+
+    # Depuis une session isolée, select_path bascule sur la session cible.
+    view.session_mode.setCurrentIndex(view.session_mode.findData(0))
+    assert view.select_path("p08.jpg") is True
+    assert view._selected_session == 1
+    assert view.session_mode.currentData() == 1
+    assert [e["path"] for e in view._entries] == [f"p{i:02d}.jpg" for i in range(6, 11)]
+    assert view.selected_paths() == ["p08.jpg"]
+
+    # Depuis « Toutes », la cible est déjà visible : pas d'isolement.
+    view.session_mode.setCurrentIndex(view.session_mode.findData(-1))
+    assert view.select_path("p02.jpg") is True
+    assert view._selected_session is None
+    assert view.selected_paths() == ["p02.jpg"]
+
+
+def test_toolbar_combos_share_compact_popup_width_like_gps_map(
+    make_timeline, qt_app
+) -> None:
+    view = make_timeline(_FakeFilterProxy(_FakeTableModel(_two_session_photos())))
+    view.session_spin.setValue(15)
+    view.show()
+    qt_app.processEvents()
+    combos = (view.base_mode, view.session_mode, view.color_mode, view.scale_mode)
+    assert all(isinstance(combo, _CompactPopupComboBox) for combo in combos)
+    for combo in combos:
+        combo.showPopup()
+        qt_app.processEvents()
+        try:
+            metrics = QFontMetrics(combo.font())
+            widest = max(
+                metrics.horizontalAdvance(combo.itemText(i))
+                for i in range(combo.count())
+            )
+            expected = min(widest + _COMBO_POPUP_MARGIN, _COMBO_POPUP_MAX_WIDTH)
+            # Le champ fermé et la popup partagent la même largeur compacte.
+            assert combo.view().window().width() == pytest.approx(expected, abs=1.0)
+            assert combo.sizeHint().width() == pytest.approx(expected, abs=1.0)
+            assert combo.minimumSizeHint().width() == pytest.approx(expected, abs=1.0)
+        finally:
+            combo.hidePopup()
+            qt_app.processEvents()
+
+
+def test_session_gap_initializes_from_dataset_preserves_manual_on_filter_and_expands_max(
+    make_timeline,
+) -> None:
+    t0 = datetime(2026, 6, 1, 8, 0, 0)
+    # Écarts de 20 min -> médiane haute = 20 min -> seuil = 80 min.
+    slow_photos = tuple(
+        make_photo(f"s{i}.jpg", datetime_original=t0 + timedelta(minutes=20 * i))
+        for i in range(5)
+    )
+    model = _FakeTableModel(slow_photos)
+    proxy = _FakeFilterProxy(model)
+    view = make_timeline(proxy)
+    assert view.session_spin.value() == 80
+    assert view.session_spin.maximum() == 1440
+    assert "max(30 min, 4 × intervalle médian haut)" in view.session_spin.toolTip()
+    assert "locales à la frise" in view.session_spin.toolTip()
+
+    # Un réglage manuel n'est pas écrasé lors d'un filtrage ni d'un reset recouvrant.
+    view.session_spin.setValue(12)
+    proxy.hidden_paths = {"s4.jpg"}
+    proxy.invalidate()
+    assert view.session_spin.value() == 12
+    model.replace_photos(slow_photos[:4])
+    assert view.session_spin.value() == 12
+
+    # Un nouveau dossier (chemins disjoints) avec écarts de 12 h -> 48 h = 2880 min :
+    # le maximum du spinbox s'agrandit automatiquement.
+    proxy.hidden_paths = set()
+    proxy.invalidate()
+    multi_day = tuple(
+        make_photo(f"d{i}.jpg", datetime_original=t0 + timedelta(hours=12 * i))
+        for i in range(5)
+    )
+    model.replace_photos(multi_day)
+    assert view.session_spin.value() == 2880
+    assert view.session_spin.maximum() == 2880
+
+    # Un autre dossier rapide ramène valeur à 30 min et maximum à 1440 min.
+    fast_photos = tuple(
+        make_photo(f"f{i}.jpg", datetime_original=t0 + timedelta(seconds=10 * i))
+        for i in range(5)
+    )
+    model.replace_photos(fast_photos)
+    assert view.session_spin.value() == 30
+    assert view.session_spin.maximum() == 1440
+
+
+def test_session_gap_uses_full_source_model_and_naive_default(make_timeline) -> None:
+    t0 = datetime(2026, 6, 1, 8, 0, 0)
+    aware_t0 = datetime(2026, 6, 1, 8, 0, 0, tzinfo=UTC)
+    # 5 photos naïves espacées de 20 min (seuil 80 min) + 4 offset-aware espacées de 1 min (30 min).
+    mixed_photos = (
+        *(
+            make_photo(f"n{i}.jpg", datetime_original=t0 + timedelta(minutes=20 * i))
+            for i in range(5)
+        ),
+        *(
+            make_photo(f"a{i}.jpg", datetime_original=aware_t0 + timedelta(minutes=i))
+            for i in range(4)
+        ),
+    )
+    model = _FakeTableModel(mixed_photos)
+    proxy = _FakeFilterProxy(model)
+    # Masquer toutes les photos naïves dans le proxy : le calcul doit quand même lire le modèle source.
+    proxy.hidden_paths = {f"n{i}.jpg" for i in range(5)}
+    view = make_timeline(proxy)
+    # Dossier mixte : la base sans fuseau est affichée par défaut (80 min),
+    # seuil calculé sur le modèle source complet bien que ses photos soient
+    # masquées dans le proxy.
+    assert view._active_base == NAIVE_BASE
+    assert view.session_spin.value() == 80
+    view.base_mode.setCurrentIndex(view.base_mode.findData(AWARE_BASE))
+    assert view.session_spin.value() == 30
+    view.base_mode.setCurrentIndex(view.base_mode.findData(NAIVE_BASE))
+    assert view.session_spin.value() == 80
+
+    # Appel explicite apply_default_session_gap (utilisé par ResultsPanel.begin_report).
+    view.session_spin.setValue(10)
+    view.apply_default_session_gap(
+        tuple(
+            make_photo(f"r{i}.jpg", datetime_original=t0 + timedelta(minutes=15 * i))
+            for i in range(5)
+        )
+    )
+    assert view.session_spin.value() == 60
+
+
+# ---------------------------------------------------------------------------
+# Bases temporelles (sans fuseau / avec fuseau) et sélecteur
+# ---------------------------------------------------------------------------
+
+
+def _mixed_base_photos(
+    naive_count: int = 5, aware_count: int = 4
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    naive_t0 = datetime(2026, 6, 1, 10, 0, 0)
+    aware_t0 = datetime(2026, 6, 1, 8, 0, 0, tzinfo=UTC)
+    naive = tuple(
+        make_photo(f"n{i}.jpg", datetime_original=naive_t0 + timedelta(minutes=20 * i))
+        for i in range(naive_count)
+    )
+    aware = tuple(
+        make_photo(f"a{i}.jpg", datetime_original=aware_t0 + timedelta(minutes=i))
+        for i in range(aware_count)
+    )
+    return naive, aware
+
+
+def _base_items(view: PhotoTimelineView) -> list[str]:
+    return [view.base_mode.itemText(i) for i in range(view.base_mode.count())]
+
+
+def test_mixed_bases_selector_defaults_to_naive(make_timeline) -> None:
+    naive, aware = _mixed_base_photos()
+    view = make_timeline(_FakeFilterProxy(_FakeTableModel(naive + aware)))
+
+    assert view.base_bar.isHidden() is False
+    assert "Fuseaux mixtes" in view.base_banner_label.text()
+    assert _base_items(view) == ["Fuseau : Sans (5)", "Fuseau : Avec (4)"]
+    assert view.base_mode.currentText() == "Fuseau : Sans (5)"
+    assert view.base_mode.currentData() == NAIVE_BASE
+    assert view._active_base == NAIVE_BASE
+    assert [e["path"] for e in view._entries] == [f"n{i}.jpg" for i in range(5)]
+    assert view._entries[1]["t"] - view._entries[0]["t"] == pytest.approx(1200.0)
+    assert view.session_spin.value() == 80
+    assert "Vue : <b>Sans fuseau</b> (heure du boîtier)" in view.stats_label.text()
+    assert "<b>4 avec fuseau hors axe</b>" in view.stats_label.text()
+    assert view._off_axis_note() == "4 avec fuseau hors axe"
+    assert (view._view0, view._view1) == (0.0, 1.0)
+
+    # Bascule vers la base avec fuseau : instant réel UTC (1 min).
+    view.base_mode.setCurrentIndex(view.base_mode.findData(AWARE_BASE))
+    assert view._active_base == AWARE_BASE
+    assert view.base_mode.currentText() == "Fuseau : Avec (4)"
+    assert view.base_mode.currentData() == AWARE_BASE
+    assert [e["path"] for e in view._entries] == [f"a{i}.jpg" for i in range(4)]
+    assert view._entries[1]["t"] - view._entries[0]["t"] == pytest.approx(60.0)
+    assert view.session_spin.value() == 30
+    assert "Vue : <b>Avec fuseau</b> (UTC)" in view.stats_label.text()
+    assert "<b>5 sans fuseau hors axe</b>" in view.stats_label.text()
+    assert view._off_axis_note() == "5 sans fuseau hors axe"
+    assert (view._view0, view._view1) == (0.0, 1.0)
+
+    view.base_mode.setCurrentIndex(view.base_mode.findData(NAIVE_BASE))
+    assert view._active_base == NAIVE_BASE
+    assert view.session_spin.value() == 80
+    assert (view._view0, view._view1) == (0.0, 1.0)
+
+    # Égalité 2/2 : la base sans fuseau est affichée par défaut.
+    naive2, aware2 = _mixed_base_photos(naive_count=2, aware_count=2)
+    tie_photos = tuple(
+        make_photo(f"t_n{i}.jpg", datetime_original=photo.datetime_original)
+        for i, photo in enumerate(naive2)
+    ) + tuple(
+        make_photo(f"t_a{i}.jpg", datetime_original=photo.datetime_original)
+        for i, photo in enumerate(aware2)
+    )
+    tie_view = make_timeline(_FakeFilterProxy(_FakeTableModel(tie_photos)))
+    assert _base_items(tie_view) == ["Fuseau : Sans (2)", "Fuseau : Avec (2)"]
+    assert tie_view.base_mode.currentData() == NAIVE_BASE
+    assert tie_view._active_base == NAIVE_BASE
+    assert [e["path"] for e in tie_view._entries] == ["t_n0.jpg", "t_n1.jpg"]
+
+    # Dossier homogène sans fuseau : le combo n'affiche que le type du dataset.
+    homogeneous = make_timeline(_FakeFilterProxy(_FakeTableModel(naive)))
+    assert _base_items(homogeneous) == ["Fuseau : Sans (5)"]
+    assert homogeneous.base_mode.currentData() == NAIVE_BASE
+    assert homogeneous._active_base == NAIVE_BASE
+    assert homogeneous.base_bar.isHidden() is True
+    assert "Vue :" not in homogeneous.stats_label.text()
+    assert "hors axe" not in homogeneous.stats_label.text()
+
+    # Dossier homogène avec fuseau : le combo n'affiche que « Avec ».
+    homogeneous_aware = make_timeline(_FakeFilterProxy(_FakeTableModel(aware)))
+    assert _base_items(homogeneous_aware) == ["Fuseau : Avec (4)"]
+    assert homogeneous_aware.base_mode.currentData() == AWARE_BASE
+    assert homogeneous_aware._active_base == AWARE_BASE
+    assert homogeneous_aware.base_bar.isHidden() is True
+
+
+def test_mixed_selector_counts_whole_dataset_while_axis_follows_proxy(make_timeline) -> None:
+    naive, aware = _mixed_base_photos()
+    proxy = _FakeFilterProxy(_FakeTableModel(naive + aware))
+    view = make_timeline(proxy)
+    assert _base_items(view) == ["Fuseau : Sans (5)", "Fuseau : Avec (4)"]
+    assert view._active_base == NAIVE_BASE
+
+    # Filtrage : toutes les photos naïves masquées dans le proxy.
+    proxy.hidden_paths = {f"n{i}.jpg" for i in range(5)}
+    proxy.invalidate()
+    assert _base_items(view) == ["Fuseau : Sans (5)", "Fuseau : Avec (4)"]
+    assert view.base_bar.isHidden() is False
+    assert view._active_base == NAIVE_BASE
+    assert view._entries == []
+    text = view.stats_label.text()
+    assert "Aucune photographie datée dans la vue courante." in text
+    assert "Vue : Sans fuseau (heure du boîtier)." in text
+    assert "4 avec fuseau hors axe." in text
+
+    view.base_mode.setCurrentIndex(view.base_mode.findData(AWARE_BASE))
+    assert [e["path"] for e in view._entries] == [f"a{i}.jpg" for i in range(4)]
+    assert view._off_axis_note() == ""
+    assert "hors axe" not in view.stats_label.text()
+
+    # Le retour du filtre ne réinitialise pas la base choisie par l'utilisateur.
+    proxy.hidden_paths = set()
+    proxy.invalidate()
+    assert view._active_base == AWARE_BASE
+    assert [e["path"] for e in view._entries] == [f"a{i}.jpg" for i in range(4)]
+    assert view._off_axis_note() == "5 sans fuseau hors axe"
+
+
+def test_per_base_session_thresholds_and_manual_overrides(make_timeline) -> None:
+    naive, aware = _mixed_base_photos()
+    photos = naive + aware
+    view = make_timeline(_FakeFilterProxy(_FakeTableModel(photos)))
+    assert view._active_base == NAIVE_BASE
+    assert view.session_spin.value() == 80
+    view.session_spin.setValue(12)  # réglage manuel propre à « sans fuseau »
+    view.base_mode.setCurrentIndex(view.base_mode.findData(AWARE_BASE))
+    assert view.session_spin.value() == 30
+    view.session_spin.setValue(45)  # réglage manuel propre à « avec fuseau »
+    view.base_mode.setCurrentIndex(view.base_mode.findData(NAIVE_BASE))
+    assert view.session_spin.value() == 12
+    view.base_mode.setCurrentIndex(view.base_mode.findData(AWARE_BASE))
+    assert view.session_spin.value() == 45
+    view.base_mode.setCurrentIndex(view.base_mode.findData(NAIVE_BASE))
+    assert view.session_spin.value() == 12
+
+    # apply_default_session_gap réinitialise les deux bases et efface les overrides.
+    view.apply_default_session_gap(photos)
+    assert view._active_base == NAIVE_BASE
+    assert view.session_spin.value() == 80
+    view.base_mode.setCurrentIndex(view.base_mode.findData(AWARE_BASE))
+    assert view.session_spin.value() == 30
+
+    # Les bornes du réglage suivent aussi la base active (48 h côté avec fuseau).
+    aware_slow = tuple(
+        make_photo(
+            f"slow{i}.jpg",
+            datetime_original=datetime(2026, 6, 1, 8, 0, tzinfo=UTC)
+            + timedelta(hours=12 * i),
+        )
+        for i in range(5)
+    )
+    slow_photos = naive + aware_slow
+    slow_view = make_timeline(_FakeFilterProxy(_FakeTableModel(slow_photos)))
+    assert slow_view._active_base == NAIVE_BASE  # mixte -> sans fuseau par défaut
+    assert slow_view.session_spin.value() == 80
+    assert slow_view.session_spin.maximum() == 1440
+    slow_view.base_mode.setCurrentIndex(slow_view.base_mode.findData(AWARE_BASE))
+    assert slow_view.session_spin.value() == 2880
+    assert slow_view.session_spin.maximum() == 2880
+
+
+def test_select_path_switches_base_and_shared_selection_is_reapplied(make_timeline) -> None:
+    naive, aware = _mixed_base_photos()
+    view = make_timeline(_FakeFilterProxy(_FakeTableModel(naive + aware)), show=True)
+    view.set_shared_selection(True)
+    events: list[list[str]] = []
+    view.selectionChanged.connect(events.append)
+
+    view.set_selected_paths(["n0.jpg", "a1.jpg"])
+    assert view.selected_paths() == ["n0.jpg"]
+    assert events == []
+    view.base_mode.setCurrentIndex(view.base_mode.findData(AWARE_BASE))
+    assert view.selected_paths() == ["a1.jpg"]
+    assert events == []
+    view.base_mode.setCurrentIndex(view.base_mode.findData(NAIVE_BASE))
+    assert view.selected_paths() == ["n0.jpg"]
+    assert events == []
+
+    # Zoom sur la base naïve puis localisation d'une photo avec fuseau :
+    # bascule de base (le zoom de l'ancien axe est réinitialisé) et centrage.
+    view.zoom(0.2, 0.5)
+    shown: list[str] = []
+    view.photoSelected.connect(shown.append)
+    assert view.select_path("a2.jpg") is True
+    assert view._active_base == AWARE_BASE
+    assert view.base_mode.currentData() == AWARE_BASE
+    assert (view._view0, view._view1) == (0.0, 1.0)
+    assert view.selected_paths() == ["a2.jpg"]
+    assert shown == ["a2.jpg"]
+    assert events[-1] == ["a2.jpg"]
+
+    # Hors sélection partagée, changer de base purge la sélection de l'ancien axe.
+    plain = make_timeline(_FakeFilterProxy(_FakeTableModel(naive + aware)))
+    plain_events: list[list[str]] = []
+    plain.selectionChanged.connect(plain_events.append)
+    assert plain.select_path("n0.jpg") is True
+    plain_events.clear()
+    plain.base_mode.setCurrentIndex(plain.base_mode.findData(AWARE_BASE))
+    assert plain._active_base == AWARE_BASE
+    assert plain.selected_paths() == []
+    assert plain_events == [[]]
+
+
+def test_tooltips_and_stats_use_wall_clock_or_explicit_utc_by_base(make_timeline) -> None:
+    naive_dt = datetime(2026, 6, 1, 10, 0, 0)
+    aware_dt = datetime(
+        2026, 6, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=2))
+    )
+    view = make_timeline(
+        _FakeFilterProxy(
+            _FakeTableModel(
+                (
+                    make_photo("n.jpg", datetime_original=naive_dt),
+                    make_photo("a.jpg", datetime_original=aware_dt),
+                )
+            )
+        )
+    )
+    # 1/1 mixte : vue sans fuseau par défaut (heure murale seule).
+    assert view._active_base == NAIVE_BASE
+    naive_text = view.stats_label.text()
+    assert "01/06/2026 10:00" in naive_text
+    assert "→" not in naive_text
+    assert "0.0 s" not in naive_text
+    assert "UTC" not in naive_text
+    naive_entry = view._entries[0]
+    assert _entry_moment_text(naive_entry) == "01/06/2026 10:00:00"
+    assert view.tooltip_of(naive_entry).split("\n")[1] == "01/06/2026 10:00:00"
+
+    view.base_mode.setCurrentIndex(view.base_mode.findData(AWARE_BASE))
+    assert view._active_base == AWARE_BASE
+    aware_text = view.stats_label.text()
+    assert "01/06/2026 08:00 UTC" in aware_text
+    assert "→" not in aware_text
+    assert "0.0 s" not in aware_text
+    aware_entry = view._entries[0]
+    expected_aware = "01/06/2026 10:00:00 +02:00 (01/06/2026 08:00:00 UTC)"
+    assert _entry_moment_text(aware_entry) == expected_aware
+    assert expected_aware in view.tooltip_of(aware_entry)
+
+
+def test_stats_footer_uses_aligned_time_range_formats(make_timeline) -> None:
+    single = make_timeline(
+        _FakeFilterProxy(
+            _FakeTableModel((
+                make_photo(
+                    "only.jpg",
+                    datetime_original=datetime(2018, 7, 1, 17, 41),
+                ),
+            ))
+        )
+    )
+    single_text = single.stats_label.text()
+    assert single_text.endswith("· 01/07/2018 17:41")
+    assert "0.0 s" not in single_text
+    assert "→" not in single_text
+
+    pair = make_timeline(
+        _FakeFilterProxy(
+            _FakeTableModel((
+                make_photo(
+                    "a.jpg",
+                    datetime_original=datetime(2026, 6, 1, 10, 0),
+                ),
+                make_photo(
+                    "b.jpg",
+                    datetime_original=datetime(2026, 6, 1, 14, 26),
+                ),
+            ))
+        )
+    )
+    assert "01/06/2026 10:00 → 14:26 (4 h 26)" in pair.stats_label.text()
+
+
+def test_suspicious_dates_remain_plotted_on_timeline_axis(make_timeline) -> None:
+    photos = (
+        make_photo("old.jpg", datetime_original=datetime(1999, 1, 1, 10, 0, 0)),
+        make_photo("ok1.jpg", datetime_original=datetime(2026, 6, 1, 10, 0, 0)),
+        make_photo("ok2.jpg", datetime_original=datetime(2026, 6, 1, 10, 5, 0)),
+    )
+    view = make_timeline(_FakeFilterProxy(_FakeTableModel(photos)))
+    assert [e["path"] for e in view._entries] == ["old.jpg", "ok1.jpg", "ok2.jpg"]
+    # Seuil adaptatif par base aligné sur la Carte GPS / le HTML (date suspecte exclue du calcul).
+    assert view.session_spin.value() == 30
+
+
 # ---------------------------------------------------------------------------
 # Couleurs, légende, infobulle & nom du dataset
 # ---------------------------------------------------------------------------
 
 
-def test_color_modes_palettes_html_escaping_and_tooltips(make_timeline) -> None:
+def test_color_modes_html_escaping_and_tooltips(make_timeline) -> None:
     t0 = datetime(2026, 6, 1, 10, 0, 0)
     photos = (
         make_photo(
@@ -539,6 +1249,11 @@ def test_color_modes_palettes_html_escaping_and_tooltips(make_timeline) -> None:
     )
     view = make_timeline(_FakeFilterProxy(model))
 
+    first_row = view.layout().itemAt(0).layout()
+    assert first_row.itemAt(0).widget() is view.base_mode
+    assert first_row.itemAt(1).widget() is view.session_mode
+    assert first_row.itemAt(2).widget() is view.color_mode
+
     view.color_mode.setCurrentIndex(view.color_mode.findData("status"))
     assert view.color_of(view._by_path["kept.jpg"]) == "#22c55e"
     assert view.color_of(view._by_path["rej.jpg"]) == "#ef4444"
@@ -555,11 +1270,7 @@ def test_color_modes_palettes_html_escaping_and_tooltips(make_timeline) -> None:
 
     view.color_mode.setCurrentIndex(view.color_mode.findData("camera"))
     assert "&lt;A&amp;B&gt;" in view.legend_label.text()
-    view.palette_mode.setCurrentIndex(view.palette_mode.findData("Océan"))
-    assert view.color_of(view._by_path["kept.jpg"]) in (
-        "#38bdf8", "#22d3ee", "#2dd4bf", "#60a5fa",
-        "#818cf8", "#a5b4fc", "#0ea5e9", "#67e8f9",
-    )
+    assert view.color_of(view._by_path["kept.jpg"]) == "#f72585"
 
     view.color_mode.setCurrentIndex(view.color_mode.findData("focal"))
     assert "35,5 mm" in view.legend_label.text()
@@ -571,6 +1282,36 @@ def test_color_modes_palettes_html_escaping_and_tooltips(make_timeline) -> None:
     tip_bad = view.tooltip_of(view._by_path["bad.jpg"])
     assert "Appareil : —" in tip_bad
     assert "Focale : —" in tip_bad
+
+
+def test_camera_color_mode_merges_case_variants(make_timeline) -> None:
+    t0 = datetime(2026, 6, 1, 10, 0, 0)
+    view = make_timeline(
+        _FakeFilterProxy(
+            _FakeTableModel(
+                (
+                    make_photo(
+                        "a.jpg",
+                        datetime_original=t0,
+                        camera_make="Canon",
+                        camera_model="EOS R5",
+                    ),
+                    make_photo(
+                        "b.jpg",
+                        datetime_original=t0 + timedelta(seconds=5),
+                        camera_make="CANON",
+                        camera_model="EOS R5",
+                    ),
+                )
+            )
+        )
+    )
+    view.color_mode.setCurrentIndex(view.color_mode.findData("camera"))
+    assert view._camera_keys == ["canon eos r5"]
+    assert view.color_of(view._by_path["a.jpg"]) == view.color_of(view._by_path["b.jpg"])
+    legend = view.legend_label.text()
+    assert legend.count("■") == 1
+    assert "Canon EOS R5 (2)" in legend
 
 
 def test_tooltip_escapes_exif_and_path_html(make_timeline) -> None:

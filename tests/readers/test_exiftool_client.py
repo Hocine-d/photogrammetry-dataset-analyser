@@ -850,3 +850,42 @@ class TestStayOpen:
         with pytest.raises(ExifToolError, match="Impossible de lancer ExifTool"):
             process.start()
         assert process.is_running is False
+
+
+def test_pump_stdout_read1_batches_lines_without_splitting_utf8() -> None:
+    payload_text = (
+        '[\n  {"Make": "Canon Élite °C", "Lens": "蔡司"}\n]\n{ready}\n'
+        "ligne_finale_sans_eol"
+    )
+    raw_all = payload_text.encode("utf-8")
+
+    class _Read1Stream:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self._pos = 0
+            self.calls = 0
+
+        def read1(self, _n: int) -> bytes:
+            self.calls += 1
+            if self._pos >= len(self._data):
+                return b""
+            size = min((self._pos % 15) + 3, len(self._data) - self._pos)
+            chunk = self._data[self._pos : self._pos + size]
+            self._pos += size
+            return chunk
+
+    stream = _Read1Stream(raw_all)
+    fake_proc = type("P", (), {"stdout": stream})()
+    process = StayOpenExifTool(Path("exiftool"))
+    process._pump_stdout(fake_proc)  # type: ignore[arg-type]
+
+    expected_lines = (
+        [ln.rstrip("\r\n") for ln in payload_text.rstrip("\n").split("\n")]
+        if payload_text.endswith("\n")
+        else payload_text.split("\n")
+    )
+    assert list(process._stdout_queue) == expected_lines
+    assert process._stdout_eof is True
+    assert stream.calls > 5  # réellement découpé en nombreux petits blocs
+    joined = "\n".join(process._stdout_queue)
+    assert "Canon Élite °C" in joined and "蔡司" in joined and "\ufffd" not in joined

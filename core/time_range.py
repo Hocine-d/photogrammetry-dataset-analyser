@@ -9,14 +9,22 @@ entre les deux bases.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from types import MappingProxyType
 
-from core.models import PhotoRecord
+from core.models import PhotoRecord, is_naive_datetime
 
 _MUTED = "#9aa3b2"
 _AMBER = "#f59e0b"
+
+#: Bases temporelles reconnues (mêmes clés que ``TemporalCohort.base``).
+NAIVE_BASE = "naive"
+AWARE_BASE = "offset-aware"
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def refine_with_subsec(dt: datetime, subsec: str | None) -> datetime:
@@ -29,6 +37,54 @@ def refine_with_subsec(dt: datetime, subsec: str | None) -> datetime:
         return dt
     microseconds = int(subsec.ljust(6, "0")[:6])
     return dt.replace(microsecond=microseconds)
+
+
+def temporal_base(dt: datetime) -> str:
+    """Base temporelle de ``dt`` : ``"naive"`` (sans fuseau) ou ``"offset-aware"``."""
+    return NAIVE_BASE if is_naive_datetime(dt) else AWARE_BASE
+
+
+def temporal_axis_seconds(dt: datetime) -> float:
+    """Coordonnée de ``dt`` sur un axe temporel, sans dépendre du fuseau du poste.
+
+    Une date naïve est lue à son heure murale (interprétée comme UTC, sans
+    conversion ni règle d'heure d'été) ; une date offset-aware est ramenée à
+    l'instant UTC réel. Deux bases ne doivent jamais partager le même axe.
+    """
+    if is_naive_datetime(dt):
+        reference = dt.replace(tzinfo=UTC)
+    else:
+        reference = dt.astimezone(UTC)
+    return (reference - _EPOCH_UTC).total_seconds()
+
+
+def format_temporal_axis(seconds: float, fmt: str) -> str:
+    """Formate une coordonnée de :func:`temporal_axis_seconds` en UTC.
+
+    Pour une date naïve, l'heure murale d'origine est ainsi restituée telle
+    quelle. Retourne ``"—"`` pour une valeur non finie ou hors de la plage des
+    dates représentables, sans jamais passer par le fuseau local du poste.
+    """
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(value):
+        return "—"
+    try:
+        moment = _EPOCH_UTC + timedelta(seconds=value)
+        return moment.strftime(fmt)
+    except (OverflowError, ValueError):
+        return "—"
+
+
+def preferred_time_base(naive_count: int, aware_count: int) -> str:
+    """Base affichée par défaut sur un axe unique : le groupe majoritaire.
+
+    À égalité (y compris sans date), la base ``"offset-aware"`` est retenue.
+    """
+    return AWARE_BASE if aware_count >= naive_count else NAIVE_BASE
+
 
 #: Plancher (s) séparant deux sessions du profil, même à cadence lente.
 SESSION_MIN_GAP_SECONDS = 1800.0
@@ -92,11 +148,23 @@ def _format_end_overnight(moment: datetime, with_seconds: bool = False) -> str:
     return f"{text}:{moment.second:02d}" if with_seconds else text
 
 
-def _format_duration(span: timedelta) -> str:
-    seconds = span.total_seconds()
-    if seconds < 90:
-        return f"{int(seconds)} s"
-    minutes = int(round(seconds / 60))
+def format_duration(seconds: float) -> str:
+    """Durée courte au format de la carte « Plage temporelle ».
+
+    ``< 90 s`` en secondes entières, puis minutes arrondies, heures avec
+    minutes sur deux chiffres si nécessaire (``2 h 05``). Retourne ``"—"``
+    pour une valeur non numérique ou non finie.
+    """
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(value):
+        return "—"
+    value = max(0.0, value)
+    if value < 90:
+        return f"{int(value)} s"
+    minutes = int(round(value / 60))
     hours, remainder = divmod(minutes, 60)
     if hours:
         return f"{hours} h" if remainder == 0 else f"{hours} h {remainder:02d}"
@@ -135,7 +203,7 @@ def _format_time_range_impl(
         if not isinstance(moment, datetime):
             undated += 1
             continue
-        if moment.tzinfo is None:
+        if is_naive_datetime(moment):
             naive.append(moment)
         else:
             aware.append(moment)
@@ -161,7 +229,24 @@ def _format_time_range_impl(
     start = min(values)
     end = max(values)
     span = end - start
+    base = format_time_range_span(start, end)
+    if span > timedelta(days=15) and (span > timedelta(days=30) or suspicious):
+        base = _amber(base, styled=styled)
+    return base + suffix
 
+
+def format_time_range_span(
+    start: datetime, end: datetime, *, suffix: str = ""
+) -> str:
+    """Formate une plage entre deux instants comme la carte « Plage temporelle ».
+
+    Une étendue inférieure à 1 s est un instant unique (aucune flèche ni durée).
+    Les secondes ne sont affichées que pour une étendue inférieure à 90 s ; la
+    durée suit :func:`format_duration` sous 24 h, puis les jours pour une
+    étendue de 1 à 15 jours, sans durée au-delà. ``suffix`` (par exemple
+    ``" UTC"``) est accolé à l'instant de fin ou à la date de fin.
+    """
+    span = end - start
     if span < timedelta(seconds=1):
         return _format_datetime(start) + suffix
 
@@ -171,27 +256,24 @@ def _format_time_range_impl(
         end_text = f"{end.hour:02d}:{end.minute:02d}"
         if with_seconds:
             end_text += f":{end.second:02d}"
-        base = f"{start_text} → {end_text} ({_format_duration(span)})"
-        return base + suffix
+        return (
+            f"{start_text} → {end_text}{suffix} "
+            f"({format_duration(span.total_seconds())})"
+        )
 
     if span < timedelta(hours=24):
         with_seconds = span < timedelta(seconds=90)
-        base = (
+        return (
             f"{_format_datetime(start, with_seconds)} → "
-            f"{_format_end_overnight(end, with_seconds)} "
-            f"({_format_duration(span)})"
+            f"{_format_end_overnight(end, with_seconds)}{suffix} "
+            f"({format_duration(span.total_seconds())})"
         )
-        return base + suffix
 
     if span <= timedelta(days=15):
         days = int(round(span.total_seconds() / 86400))
-        base = f"{_format_date(start)} → {_format_date(end)} ({days} j)"
-        return base + suffix
+        return f"{_format_date(start)} → {_format_date(end)}{suffix} ({days} j)"
 
-    base = f"{_format_date(start)} → {_format_date(end)}"
-    if span > timedelta(days=30) or suspicious:
-        base = _amber(base, styled=styled)
-    return base + suffix
+    return f"{_format_date(start)} → {_format_date(end)}{suffix}"
 
 
 def format_time_range(
@@ -212,6 +294,65 @@ def format_time_range_text(
     return _format_time_range_impl(photos, today, styled=False)
 
 
+def adaptive_gap_threshold_from_deltas(deltas: Sequence[float]) -> float:
+    """Calcule le seuil adaptatif de coupure de session (en secondes).
+
+    Vaut ``max(SESSION_MIN_GAP_SECONDS, SESSION_GAP_FACTOR × médiane haute)`` ;
+    la médiane haute des écarts strictement positifs n'est utilisée qu'à partir
+    de ``SESSION_MEDIAN_MIN_DELTAS`` valeurs, sinon le plancher de 30 minutes
+    s'applique seul.
+    """
+    positive = sorted(delta for delta in deltas if delta > 0)
+    reference = (
+        positive[len(positive) // 2]
+        if len(positive) >= SESSION_MEDIAN_MIN_DELTAS
+        else 0.0
+    )
+    return max(SESSION_MIN_GAP_SECONDS, reference * SESSION_GAP_FACTOR)
+
+
+def _ordered_deltas(
+    entries: Sequence[tuple[datetime, PhotoRecord]],
+) -> tuple[list[tuple[datetime, PhotoRecord]], list[float]]:
+    ordered = sorted(entries, key=lambda item: (item[0], item[1].relative_path))
+    deltas = [
+        (ordered[index + 1][0] - ordered[index][0]).total_seconds()
+        for index in range(len(ordered) - 1)
+    ]
+    return ordered, deltas
+
+
+def _collect_valid_entries(
+    photos: Sequence[PhotoRecord], today: date | None = None
+) -> tuple[dict[str, list[tuple[datetime, PhotoRecord]]], int, list[datetime], int, int]:
+    """Partitionne les photographies par base temporelle en écartant les dates suspectes."""
+    reference = today or date.today()
+    undated = 0
+    suspicious: list[datetime] = []
+    naive_count = 0
+    aware_count = 0
+    entries: dict[str, list[tuple[datetime, PhotoRecord]]] = {
+        NAIVE_BASE: [],
+        AWARE_BASE: [],
+    }
+    for photo in photos:
+        moment = photo.datetime_original
+        if not isinstance(moment, datetime):
+            undated += 1
+            continue
+        is_naive = is_naive_datetime(moment)
+        if is_naive:
+            naive_count += 1
+        else:
+            aware_count += 1
+        if _is_suspicious(moment, reference):
+            suspicious.append(moment)
+            continue
+        refined = refine_with_subsec(moment, getattr(photo, "subsec", None))
+        entries[NAIVE_BASE if is_naive else AWARE_BASE].append((refined, photo))
+    return entries, undated, suspicious, naive_count, aware_count
+
+
 def _split_base_sessions(
     entries: list[tuple[datetime, PhotoRecord]],
 ) -> list[list[PhotoRecord]]:
@@ -224,18 +365,8 @@ def _split_base_sessions(
     """
     if not entries:
         return []
-    ordered = sorted(entries, key=lambda item: (item[0], item[1].relative_path))
-    deltas = [
-        (ordered[index + 1][0] - ordered[index][0]).total_seconds()
-        for index in range(len(ordered) - 1)
-    ]
-    positive = sorted(delta for delta in deltas if delta > 0)
-    reference = (
-        positive[len(positive) // 2]
-        if len(positive) >= SESSION_MEDIAN_MIN_DELTAS
-        else 0.0
-    )
-    threshold = max(SESSION_MIN_GAP_SECONDS, reference * SESSION_GAP_FACTOR)
+    ordered, deltas = _ordered_deltas(entries)
+    threshold = adaptive_gap_threshold_from_deltas(deltas)
     sessions: list[list[PhotoRecord]] = [[ordered[0][1]]]
     for index, delta in enumerate(deltas):
         if delta > threshold:
@@ -243,6 +374,59 @@ def _split_base_sessions(
         else:
             sessions[-1].append(ordered[index + 1][1])
     return sessions
+
+
+def adaptive_session_gaps_by_base(
+    photos: Sequence[PhotoRecord], today: date | None = None
+) -> Mapping[str, float]:
+    """Retourne le seuil adaptatif de session (s) pour chaque base temporelle.
+
+    Utilise le même partitionnement (dates naïves / avec fuseau séparées) et
+    la même exclusion des dates suspectes que :func:`split_time_sessions`.
+    Les bases vides ou sans ``SESSION_MEDIAN_MIN_DELTAS`` écarts positifs
+    reçoivent le plancher ``SESSION_MIN_GAP_SECONDS``.
+    """
+    entries, _undated, _suspicious, _naive_count, _aware_count = _collect_valid_entries(
+        photos, today=today
+    )
+    thresholds: dict[str, float] = {}
+    for base in (NAIVE_BASE, AWARE_BASE):
+        base_entries = entries[base]
+        if len(base_entries) < 2:
+            thresholds[base] = SESSION_MIN_GAP_SECONDS
+        else:
+            _, deltas = _ordered_deltas(base_entries)
+            thresholds[base] = adaptive_gap_threshold_from_deltas(deltas)
+    return MappingProxyType(thresholds)
+
+
+def default_session_gap_seconds(
+    photos: Sequence[PhotoRecord], today: date | None = None
+) -> float:
+    """Seuil de session initial unique (s) pour les vues à réglage global.
+
+    Retourne le seuil adaptatif du seul groupe daté non suspect ; en cas de
+    mélange entre dates naïves et avec fuseau, retourne le seuil du groupe
+    majoritaire (effectif non suspect), ou ``SESSION_MIN_GAP_SECONDS`` (30 min)
+    en cas d'égalité ou d'absence de dates valides.
+    """
+    entries, _undated, _suspicious, _naive_count, _aware_count = _collect_valid_entries(
+        photos, today=today
+    )
+    naive_entries = entries[NAIVE_BASE]
+    aware_entries = entries[AWARE_BASE]
+    if not naive_entries and not aware_entries:
+        return SESSION_MIN_GAP_SECONDS
+    if len(naive_entries) > len(aware_entries):
+        chosen = naive_entries
+    elif len(aware_entries) > len(naive_entries):
+        chosen = aware_entries
+    else:
+        return SESSION_MIN_GAP_SECONDS
+    if len(chosen) < 2:
+        return SESSION_MIN_GAP_SECONDS
+    _, deltas = _ordered_deltas(chosen)
+    return adaptive_gap_threshold_from_deltas(deltas)
 
 
 def split_time_sessions(
@@ -255,33 +439,12 @@ def split_time_sessions(
     ``today + 1 jour``) sont exclues des sessions et comptabilisées à part.
     Les Δt sont calculés sur les dates raffinées par ``SubSecTimeOriginal``.
     """
-    reference = today or date.today()
-    undated = 0
-    suspicious: list[datetime] = []
-    naive_count = 0
-    aware_count = 0
-    entries: dict[str, list[tuple[datetime, PhotoRecord]]] = {
-        "naive": [],
-        "offset-aware": [],
-    }
-    for photo in photos:
-        moment = photo.datetime_original
-        if not isinstance(moment, datetime):
-            undated += 1
-            continue
-        is_naive = moment.tzinfo is None
-        if is_naive:
-            naive_count += 1
-        else:
-            aware_count += 1
-        if _is_suspicious(moment, reference):
-            suspicious.append(moment)
-            continue
-        refined = refine_with_subsec(moment, getattr(photo, "subsec", None))
-        entries["naive" if is_naive else "offset-aware"].append((refined, photo))
+    entries, undated, suspicious, naive_count, aware_count = _collect_valid_entries(
+        photos, today=today
+    )
 
     sessions: list[TimeSession] = []
-    for base in ("naive", "offset-aware"):
+    for base in (NAIVE_BASE, AWARE_BASE):
         for grouped in _split_base_sessions(entries[base]):
             sessions.append(TimeSession(base=base, photos=tuple(grouped)))
     return SessionSplit(

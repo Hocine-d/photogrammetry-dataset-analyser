@@ -660,7 +660,11 @@ def test_read_image_uses_and_releases_budget_even_when_load_raises(
     budget = _RecordingBudget(1_000_000)
 
     res_ok = read_image(photo_ok, read_check_mode="full", budget=budget)
-    expected_est = budget.estimate_bytes(64, 48)
+    with Image.open(photo_ok) as im:
+        im.draft("RGB", (64 // 8, 48 // 8))
+        drafted_size = im.size
+    expected_est = budget.estimate_bytes(*drafted_size)
+    assert expected_est < budget.estimate_bytes(64, 48)
     assert res_ok.decoded is True
     assert budget.events == [
         ("acquire", expected_est, False),
@@ -690,3 +694,17 @@ def test_read_image_uses_and_releases_budget_even_when_load_raises(
         ("release", expected_est, False),
     ]
     assert budget.metrics().active_count == 0
+
+
+def test_read_image_non_draft_budget_uses_full_resolution(
+    make_jpeg,
+) -> None:
+    png = make_jpeg("budget_full.png", size=(80, 60), fmt="PNG")
+    budget = _RecordingBudget(10_000_000)
+    res = read_image(png, read_check_mode="full", budget=budget)
+    expected = budget.estimate_bytes(80, 60)
+    assert res.decoded is True
+    assert budget.events == [
+        ("acquire", expected, False),
+        ("release", expected, False),
+    ]

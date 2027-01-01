@@ -30,6 +30,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from core.models import DatasetReport, ReadResult
+from core.parallelism import map_bounded_ordered
 from readers.file_fingerprint import compute_sha256_full, stat_snapshot
 
 LOGGER = logging.getLogger(__name__)
@@ -206,6 +207,7 @@ def scan_duplicates(
     on_progress: Callable[[int, int], None] | None = None,
     full_hash_fn: Callable[[Path], str | None] | None = None,
     verify_identity: bool = False,
+    max_workers: int | None = None,
 ) -> DuplicateScan:
     """Exécute les trois passes de détection de doublons.
 
@@ -215,10 +217,13 @@ def scan_duplicates(
     ``on_progress``.
 
     ``cancel_check`` est vérifié après la deuxième passe et en troisième passe
-    avant chaque calcul de SHA-256 complet. En cas d'annulation,
+    avant chaque calcul de SHA-256 complet (ou avant chaque soumission de la
+    fenêtre bornée lorsque ``max_workers`` > 1). En cas d'annulation,
     ``quick_hashes``, les ``sha256_fulls`` déjà calculés et
     ``excluded_files`` sont retournés, mais ``duplicate_groups`` reste vide
-    ``()`` et le palier final de ``on_progress`` n'est pas appelé.
+    ``()`` et le palier final de ``on_progress`` n'est pas appelé. La
+    parallélisation de la passe 3 préserve l'ordre d'entrée des résultats et
+    l'appel de ``on_progress`` sur le thread appelant.
     """
     if not detect:
         return DuplicateScan({}, {}, (), ())
@@ -254,24 +259,70 @@ def scan_duplicates(
     base_done = total // 2
     remaining_units = total - base_done
     sha256_fulls: dict[str, str] = {}
-    for group in colliding_groups:
-        for identity in group:
-            if cancel_check is not None and cancel_check():
-                LOGGER.info("Détection des doublons interrompue (annulation)")
-                return DuplicateScan(quick_hashes, sha256_fulls, tuple(excluded), ())
-            digest = _compute_verified_sha256_full(
+    if max_workers is not None and (
+        isinstance(max_workers, bool) or max_workers < 1
+    ):
+        raise ValueError(f"max_workers invalide : {max_workers!r}")
+
+    if max_workers is not None and max_workers > 1 and colliding_groups:
+        flat_collisions = [
+            identity for group in colliding_groups for identity in group
+        ]
+
+        def hash_one(identity: FileIdentity) -> tuple[FileIdentity, str | None]:
+            return (
                 identity,
-                hash_fn,
-                verify_identity=verify_identity,
+                _compute_verified_sha256_full(
+                    identity,
+                    hash_fn,
+                    verify_identity=verify_identity,
+                ),
             )
+
+        def on_one_done(_outcome: tuple[FileIdentity, str | None]) -> None:
+            nonlocal colliding_done
             colliding_done += 1
             if colliding_total > 0:
                 report_progress(
                     base_done + (colliding_done * remaining_units) // colliding_total,
                     total,
                 )
+
+        outcome = map_bounded_ordered(
+            hash_one,
+            flat_collisions,
+            max_workers=max_workers,
+            cancel_check=cancel_check,
+            on_complete=on_one_done,
+        )
+        for identity, digest in outcome.items:
             if digest is not None:
                 sha256_fulls[identity.relative_path] = digest
+        if outcome.cancelled or (cancel_check is not None and cancel_check()):
+            LOGGER.info("Détection des doublons interrompue (annulation)")
+            return DuplicateScan(quick_hashes, sha256_fulls, tuple(excluded), ())
+    else:
+        for group in colliding_groups:
+            for identity in group:
+                if cancel_check is not None and cancel_check():
+                    LOGGER.info("Détection des doublons interrompue (annulation)")
+                    return DuplicateScan(
+                        quick_hashes, sha256_fulls, tuple(excluded), ()
+                    )
+                digest = _compute_verified_sha256_full(
+                    identity,
+                    hash_fn,
+                    verify_identity=verify_identity,
+                )
+                colliding_done += 1
+                if colliding_total > 0:
+                    report_progress(
+                        base_done
+                        + (colliding_done * remaining_units) // colliding_total,
+                        total,
+                    )
+                if digest is not None:
+                    sha256_fulls[identity.relative_path] = digest
 
     duplicate_groups = _build_duplicate_groups(sha256_fulls)
     report_progress(total, total)

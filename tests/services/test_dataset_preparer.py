@@ -9,7 +9,7 @@ Couvre :
   acycliques, précontrôle) ;
 - ``DatasetPreparer.execute`` (déplacements, renommage chaîné, callbacks de
   progression, isolation des erreurs E/S, ``keep_names`` / ``skipped_already_done``,
-  collisions et absences tardives, plan v3, CSV 13 col., manifeste v2, annulation
+  collisions et absences tardives, plan v1, CSV 13 col., manifeste v1, annulation
   sans manifeste, espace faible, mutations tardives à taille/mtime conservés) ;
 - ``DatasetPreparer.load_plan``, ``read_mapping_rows`` et ``resume`` (corruptions
   JSON/CSV, coupure UTF-8/en-tête CSV, coupure entre ``os.rename`` et écriture CSV,
@@ -26,6 +26,8 @@ import csv
 import json
 import os
 import shutil
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -314,6 +316,66 @@ def test_build_plan_chronological_subsec_sorting_and_extension_preservation(
     }
 
 
+def test_build_plan_start_index_numbering_and_width(tmp_path: Path) -> None:
+    cfg = default_config()
+    photos = tuple(
+        _write_photo(tmp_path, f"{name}.jpg", bytes([i + 1])) for i, name in enumerate("abcde")
+    )
+    report = make_report(source_path=tmp_path, photos=photos)
+    preparer = DatasetPreparer(cfg, tmp_path, report)
+    decisions = DecisionSnapshot({p.relative_path: PhotoStatus.KEPT for p in photos})
+
+    def destinations(start_index: int) -> list[str]:
+        plan = preparer.build_plan("site", decisions, start_index=start_index)
+        return [str(op.destination_relative_path) for op in plan.operations]
+
+    assert destinations(1) == [
+        "site_01.jpg", "site_02.jpg", "site_03.jpg", "site_04.jpg", "site_05.jpg",
+    ]
+    assert destinations(0) == [
+        "site_00.jpg", "site_01.jpg", "site_02.jpg", "site_03.jpg", "site_04.jpg",
+    ]
+    assert destinations(5) == [
+        "site_05.jpg", "site_06.jpg", "site_07.jpg", "site_08.jpg", "site_09.jpg",
+    ]
+    # Le dernier numéro (102) impose 3 chiffres à toute la série.
+    assert destinations(98) == [
+        "site_098.jpg", "site_099.jpg", "site_100.jpg", "site_101.jpg", "site_102.jpg",
+    ]
+    assert dataset_preparer.rename_numbering_width(2, 5, 98) == 3
+    assert dataset_preparer.rename_numbering_width(4, 5, 1) == 4
+    assert dataset_preparer.rename_numbering_width(2, 0, 1) == 2
+
+
+@pytest.mark.parametrize("bad_start", [-1, True, False, 1.5, "5", None])
+def test_build_plan_rejects_invalid_start_index(tmp_path: Path, bad_start: object) -> None:
+    cfg = default_config()
+    p1 = _write_photo(tmp_path, "a.jpg", b"aaa")
+    report = make_report(source_path=tmp_path, photos=(p1,))
+    preparer = DatasetPreparer(cfg, tmp_path, report)
+    decisions = DecisionSnapshot({"a.jpg": PhotoStatus.KEPT})
+    with pytest.raises(PreparationRefusedError, match="numéro de départ"):
+        preparer.build_plan("site", decisions, start_index=bad_start)  # type: ignore[arg-type]
+
+
+def test_build_plan_start_index_conflict_with_existing_file(tmp_path: Path) -> None:
+    cfg = default_config()
+    p1 = _write_photo(tmp_path, "a.jpg", b"aaa")
+    p2 = _write_photo(tmp_path, "b.jpg", b"bbb")
+    (tmp_path / "site_05.jpg").write_bytes(b"existant")
+    report = make_report(source_path=tmp_path, photos=(p1, p2))
+    preparer = DatasetPreparer(cfg, tmp_path, report)
+    decisions = DecisionSnapshot({"a.jpg": PhotoStatus.KEPT, "b.jpg": PhotoStatus.KEPT})
+    # Départ 1 : aucune collision ; départ 5 : site_05.jpg est déjà occupé hors plan.
+    assert [
+        op.destination_relative_path
+        for op in preparer.build_plan("site", decisions).operations
+    ] == ["site_01.jpg", "site_02.jpg"]
+    with pytest.raises(RenamingConflictError) as exc_info:
+        preparer.build_plan("site", decisions, start_index=5)
+    assert any("site_05.jpg" in conflict for conflict in exc_info.value.conflicts)
+
+
 def test_build_plan_and_execute_keep_names_mode(tmp_path: Path) -> None:
     cfg = default_config()
     p1 = _write_photo(tmp_path, "IMG_10.JPG", b"111")
@@ -563,9 +625,9 @@ def test_execute_full_workflow_writes_plan_csv_and_manifest_schemas(
     assert (tmp_path / "_Rejected" / "r.jpg").read_bytes() == b"rej-bytes"
     assert (tmp_path / "_Rejected" / "Unreadable" / "u.jpg").read_bytes() == b"bad-bytes"
 
-    # Schéma plan v3
+    # Schéma plan v1
     plan_json = json.loads(preparer.plan_path.read_text(encoding="utf-8"))
-    assert plan_json["schema_version"] == PLAN_SCHEMA_VERSION == 3
+    assert plan_json["schema_version"] == PLAN_SCHEMA_VERSION == 1
     assert plan_json["integrity_mode"] == "full"
     assert all(len(op) == 9 and op["source_sha256_full"] for op in plan_json["operations"])
 
@@ -579,9 +641,9 @@ def test_execute_full_workflow_writes_plan_csv_and_manifest_schemas(
     assert tuple(header) == CSV_COLUMNS
     assert len(rows) == 3
 
-    # Schéma manifeste v2 (28 clés au total)
+    # Schéma manifeste v1 (28 clés au total)
     manifest = json.loads(preparer.manifest_path.read_text(encoding="utf-8"))
-    assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 2
+    assert manifest["schema_version"] == MANIFEST_SCHEMA_VERSION == 1
     assert len(manifest) == 9
     assert len(manifest["preparation_config"]) == 12
     assert len(manifest["counts"]) == 7
@@ -1638,3 +1700,179 @@ def test_check_summary_invariants_detects_all_violations() -> None:
     assert "moved_count > rejected_count + unreadable_count" in violations
     assert "operation_error sans issue failed_/skipped_ : a.jpg" in violations
     assert "is_resume avec archived_dirs non vide" in violations
+
+
+# ---------------------------------------------------------------------------
+# build_plan : parallélisme borné du précontrôle
+# ---------------------------------------------------------------------------
+
+
+def _build_mixed_preflight_dataset(tmp_path: Path):
+    """Crée 40 fichiers réels couvrant tous les cas de précontrôle et de statuts."""
+    photos = []
+    statuses: dict[str, PhotoStatus] = {}
+    base_dt = datetime(2026, 5, 1, 10, 0, 0, tzinfo=UTC)
+    for index in range(40):
+        name = f"IMG_{index:04d}.jpg"
+        path = tmp_path / name
+        payload = f"photo-{index}-".encode("ascii") + bytes([index]) * (
+            1024 * (index % 5 + 1)
+        )
+        photo = _write_photo(tmp_path, name, payload)
+        if index < 22:
+            status = PhotoStatus.KEPT
+            photo = replace(
+                photo, datetime_original=base_dt if index % 3 else None
+            )
+        elif index < 29:
+            status = PhotoStatus.REJECTED
+        elif index < 33:
+            status = PhotoStatus.UNUSABLE
+            photo = replace(
+                photo,
+                read_result=ReadResult.UNREADABLE,
+                read_error="illisible",
+                integrity_fingerprint=None,
+            )
+        elif index == 33:
+            # Rejetée mais illisible sur disque : déplacée vers _Rejected/Unreadable.
+            status = PhotoStatus.REJECTED
+            photo = replace(
+                photo,
+                read_result=ReadResult.UNREADABLE,
+                read_error="illisible",
+            )
+        elif index in (34, 35):
+            # Conservée mais modifiée après l'analyse (précontrôle non « ready »).
+            status = PhotoStatus.KEPT
+            with path.open("ab") as fh:
+                fh.write(b"modified-after-analysis")
+        elif index in (36, 37):
+            status = PhotoStatus.REJECTED
+            path.unlink()
+        else:
+            status = PhotoStatus.UNUSABLE
+            photo = replace(
+                photo,
+                read_result=ReadResult.UNREADABLE,
+                read_error="illisible",
+            )
+            with path.open("ab") as fh:
+                fh.write(b"modified-unusable")
+        photos.append(photo)
+        statuses[name] = status
+    report = make_report(source_path=tmp_path, photos=tuple(photos))
+    return report, DecisionSnapshot(statuses)
+
+
+@pytest.mark.parametrize("keep_names", [False, True])
+def test_build_plan_parallel_preflight_matches_sequential_plan(
+    tmp_path: Path, keep_names: bool
+) -> None:
+    report, decisions = _build_mixed_preflight_dataset(tmp_path)
+
+    cfg_seq = default_config()
+    cfg_seq["analysis"]["io_workers"] = 8
+    cfg_seq["analysis"]["max_workers"] = 1
+    plan_seq = DatasetPreparer(cfg_seq, tmp_path, report).build_plan(
+        "site", decisions, keep_names=keep_names
+    )
+
+    cfg_par = default_config()
+    cfg_par["analysis"]["io_workers"] = 8
+    cfg_par["analysis"]["max_workers"] = 8
+    plan_par = DatasetPreparer(cfg_par, tmp_path, report).build_plan(
+        "site", decisions, keep_names=keep_names
+    )
+
+    assert plan_par.dataset_name == plan_seq.dataset_name == "site"
+    assert plan_par.integrity_mode == plan_seq.integrity_mode == "partial"
+    assert plan_par.source_path == plan_seq.source_path == tmp_path
+    assert plan_par.operations == plan_seq.operations
+    assert len(plan_par.operations) > 0
+    assert {
+        "ready",
+        "failed_io",
+        "skipped_source_changed",
+        "skipped_integrity_unavailable",
+    } <= {op.preflight_result for op in plan_par.operations}
+
+
+def test_build_plan_preflight_runs_concurrently_with_io_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report, decisions = _build_mixed_preflight_dataset(tmp_path)
+    real_fingerprint = dataset_preparer.compute_integrity_fingerprint
+    lock = threading.Lock()
+    state = {"active": 0, "max_active": 0, "calls": 0}
+
+    def tracked_fingerprint(path):
+        with lock:
+            state["active"] += 1
+            state["calls"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            time.sleep(0.02)
+            return real_fingerprint(path)
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(
+        dataset_preparer, "compute_integrity_fingerprint", tracked_fingerprint
+    )
+
+    cfg_serial = default_config()
+    cfg_serial["analysis"]["io_workers"] = 8
+    cfg_serial["analysis"]["max_workers"] = 1
+    DatasetPreparer(cfg_serial, tmp_path, report).build_plan("site", decisions)
+    serial_max_active = state["max_active"]
+    serial_calls = state["calls"]
+
+    state["max_active"] = 0
+    state["calls"] = 0
+    cfg_parallel = default_config()
+    cfg_parallel["analysis"]["io_workers"] = 8
+    cfg_parallel["analysis"]["max_workers"] = 8
+    DatasetPreparer(cfg_parallel, tmp_path, report).build_plan("site", decisions)
+
+    assert serial_calls > 0
+    assert serial_max_active == 1
+    assert state["calls"] == serial_calls
+    assert state["max_active"] > 1
+
+
+def test_build_plan_full_integrity_sha256_consistent_in_parallel(
+    tmp_path: Path,
+) -> None:
+    report, decisions = _build_mixed_preflight_dataset(tmp_path)
+
+    cfg_seq = default_config()
+    cfg_seq["preparation"]["integrity_mode"] = "full"
+    cfg_seq["analysis"]["max_workers"] = 1
+    plan_seq = DatasetPreparer(cfg_seq, tmp_path, report).build_plan(
+        "site", decisions
+    )
+
+    cfg_par = default_config()
+    cfg_par["preparation"]["integrity_mode"] = "full"
+    cfg_par["analysis"]["io_workers"] = 8
+    cfg_par["analysis"]["max_workers"] = 8
+    plan_par = DatasetPreparer(cfg_par, tmp_path, report).build_plan(
+        "site", decisions
+    )
+
+    assert plan_par.integrity_mode == plan_seq.integrity_mode == "full"
+    assert plan_par.operations == plan_seq.operations
+    ready_ops = [
+        op for op in plan_par.operations if op.preflight_result == "ready"
+    ]
+    assert ready_ops
+    for op in ready_ops:
+        assert op.source_sha256_full is not None
+        assert op.source_sha256_full == compute_sha256_full(
+            tmp_path / op.source_relative_path
+        )
+    for op in plan_par.operations:
+        if op.preflight_result != "ready":
+            assert op.source_sha256_full is None

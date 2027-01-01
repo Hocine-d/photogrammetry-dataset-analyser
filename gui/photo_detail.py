@@ -6,8 +6,8 @@ Inspecteur compact pensé pour une largeur réduite (~260–300 px) :
 - identité du fichier et statut de décision (``Conservée`` / ``Rejetée`` /
   ``Non exploitable``), état de lecture affiché uniquement hors nominal ;
 - fiche technique concise (format, dimensions, orientation, volume),
-  exposition compacte alignée sur les règles (focale, ouverture, vitesse, ISO),
-  date et état GPS, matériel (boîtier · objectif) ;
+  exposition compacte alignée sur les règles (focale, ouverture, vitesse, ISO,
+  état du flash), date et état GPS, matériel (boîtier · objectif) ;
 - **Signalements** propres à la photographie (``PHOTO`` et ``SUBSET`` ; les
   constats ``PROFILE`` restent dans la vue « Profil dataset »), avec des messages et
   recommandations individualisés pour les constats de lot (``exif_coverage``,
@@ -106,6 +106,7 @@ _EXPOSURE_RULE_FIELDS: Mapping[str, str] = MappingProxyType(
         "aperture_high": "aperture",
         "slow_shutter": "shutter",
         "iso_high": "iso",
+        "flash_fired": "flash",
     }
 )
 
@@ -216,7 +217,7 @@ def _exposure_highlights(own_findings: Iterable[Finding]) -> dict[str, str]:
 
 
 def _exposure_line(photo: PhotoRecord, own_findings: Iterable[Finding]) -> str:
-    """Ligne compacte focale · ouverture · vitesse · ISO (alignée sur les règles)."""
+    """Ligne compacte focale · ouverture · vitesse · ISO · état du flash (alignée sur les règles)."""
     highlights = _exposure_highlights(own_findings)
     tokens: list[str] = []
     if _is_positive_finite(photo.focal_length_mm):
@@ -233,6 +234,12 @@ def _exposure_line(photo: PhotoRecord, own_findings: Iterable[Finding]) -> str:
         text = f"ISO{NBSP}{photo.iso}"
         color = highlights.get("iso")
         tokens.append(_colored(text, color, bold=True) if color else escape(text))
+    if photo.flash_fired is True:
+        text = "Flash déclenché"
+        color = highlights.get("flash")
+        tokens.append(_colored(text, color, bold=True) if color else escape(text))
+    elif photo.flash_fired is False:
+        tokens.append(_muted("Flash non déclenché"))
     return " \u00b7 ".join(tokens)
 
 

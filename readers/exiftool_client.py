@@ -418,17 +418,71 @@ class StayOpenExifTool:
                 self._cond.notify_all()
             return
         try:
-            for raw_line in iter(stream.readline, b""):
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                with self._cond:
-                    self._stdout_queue.append(line)
-                    self._cond.notify_all()
+            read1 = getattr(stream, "read1", None)
+            if callable(read1):
+                # Chemin rapide : lecture par blocs du tampon binaire (1 appel OS
+                # par bloc de 64 Kio), regroupement des lignes sous un seul verrou
+                # et une seule notification — évite des milliers de cycles de
+                # verrou sur les grandes sorties JSON multi-lignes.
+                pending_bytes = b""
+                while True:
+                    raw = read1(65536)
+                    if not raw:
+                        break
+                    # Accumulation en octets : une ligne complète terminée par \n
+                    # est une séquence UTF-8 autonome (jamais coupée dans un caractère).
+                    raw_combined = pending_bytes + raw
+                    parts = raw_combined.split(b"\n")
+                    pending_bytes = parts.pop()
+                    batch = [
+                        ln.decode("utf-8", errors="replace").rstrip("\r\n")
+                        for ln in parts
+                    ]
+                    if batch:
+                        with self._cond:
+                            self._stdout_queue.extend(batch)
+                            self._cond.notify_all()
+                if pending_bytes:
+                    with self._cond:
+                        last_line = pending_bytes.decode(
+                            "utf-8", errors="replace"
+                        ).rstrip("\r\n")
+                        self._stdout_queue.append(last_line)
+                        self._cond.notify_all()
+            else:
+                # Repli pour les flux/doubles ne fournissant que readline().
+                for raw_line in iter(stream.readline, b""):
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    with self._cond:
+                        self._stdout_queue.append(line)
+                        self._cond.notify_all()
         except (OSError, ValueError):
             pass
         finally:
             with self._cond:
                 self._stdout_eof = True
                 self._cond.notify_all()
+
+    def _pop_stdout_locked(self, output_lines: list[str]) -> bool:
+        """Vide le tampon stdout (``_cond`` détenu) ; Vrai si ``{ready}`` trouvé.
+
+        Préserve dans la file d'éventuelles lignes postérieures à la sentinelle.
+        """
+        while self._stdout_queue:
+            batch = list(self._stdout_queue)
+            try:
+                idx = batch.index(READY_SENTINEL)
+            except ValueError:
+                self._stdout_queue.clear()
+                output_lines.extend(batch)
+                return False
+            remainder = batch[idx + 1 :]
+            self._stdout_queue.clear()
+            if remainder:
+                self._stdout_queue.extend(remainder)
+            output_lines.extend(batch[:idx])
+            return True
+        return False
 
     def _pump_stderr(self, process: subprocess.Popen[bytes]) -> None:
         stream: IO[bytes] | None = process.stderr
@@ -544,14 +598,11 @@ class StayOpenExifTool:
                     cancel_logged = True
                     LOGGER.debug("Annulation demandée pendant l'attente de {ready}")
                 with self._cond:
-                    while self._stdout_queue:
-                        line = self._stdout_queue.popleft()
-                        if line == READY_SENTINEL:
-                            return StayOpenResult(
-                                output="\n".join(output_lines),
-                                stderr=self._stderr_result_when_ready(process, start),
-                            )
-                        output_lines.append(line)
+                    if self._pop_stdout_locked(output_lines):
+                        return StayOpenResult(
+                            output="\n".join(output_lines),
+                            stderr=self._stderr_result_when_ready(process, start),
+                        )
 
                     if self._stdout_eof:
                         break
@@ -567,14 +618,11 @@ class StayOpenExifTool:
                             lambda: self._stdout_eof,
                             timeout=min(0.5, remaining),
                         )
-                        while self._stdout_queue:
-                            line = self._stdout_queue.popleft()
-                            if line == READY_SENTINEL:
-                                return StayOpenResult(
-                                    output="\n".join(output_lines),
-                                    stderr=self._stderr_result_when_ready(process, start),
-                                )
-                            output_lines.append(line)
+                        if self._pop_stdout_locked(output_lines):
+                            return StayOpenResult(
+                                output="\n".join(output_lines),
+                                stderr=self._stderr_result_when_ready(process, start),
+                            )
                         break
 
                     self._cond.wait(timeout=min(0.2, remaining))
@@ -819,11 +867,22 @@ class ExifToolClient:
 
     # -- écriture ----------------------------------------------------------
 
-    def stay_open(self) -> StayOpenExifTool:
-        """Crée (sans démarrer) un processus d'écriture ``-stay_open`` ; lève :class:`ExifToolError` si introuvable."""
+    def stay_open(self, timeout_seconds: float | None = None) -> StayOpenExifTool:
+        """Crée (sans démarrer) un processus ``-stay_open`` ; lève :class:`ExifToolError` si introuvable.
+
+        ``timeout_seconds`` permet de borner l'attente des réponses ``{ready}``
+        (lecture en pool ou écriture) indépendamment de ``write_timeout_seconds``.
+        """
         if self.executable is None:
             raise ExifToolError("ExifTool introuvable.")
-        return StayOpenExifTool(self.executable, self.write_timeout_seconds)
+        timeout = (
+            self.write_timeout_seconds
+            if timeout_seconds is None
+            else _coerce_non_negative_timeout(
+                timeout_seconds, self.write_timeout_seconds, "timeout_seconds"
+            )
+        )
+        return StayOpenExifTool(self.executable, timeout)
 
     def run_write_batch(self, commands: Sequence[Sequence[str]]) -> subprocess.CompletedProcess[str]:
         """Applique plusieurs commandes d'écriture en un seul processus via ``-@ argfile``.

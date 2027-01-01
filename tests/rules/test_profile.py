@@ -41,7 +41,7 @@ def test_group_key_for_each_kind() -> None:
     assert group_key(photo, "dimensions") == (6000, 4000)
     assert group_key(photo, "orientation") == "portrait"
     assert group_key(photo, "format") == "JPEG"
-    assert group_key(photo, "white_balance") == "Auto"
+    assert group_key(photo, "white_balance") == "auto"
     assert group_key(photo, "gps") == "usable"
 
 
@@ -130,6 +130,29 @@ def test_build_groups_counts_shares_and_ordering() -> None:
     assert lenses[-1].key is None
     assert lenses[-1].label == UNSPECIFIED_LABEL
     assert lenses[-1].count == 1
+
+
+def test_white_balance_groups_ignore_case_and_extra_spaces() -> None:
+    photos = (
+        make_photo("a.jpg", white_balance="auto"),
+        make_photo("b.jpg", white_balance="AUTO"),
+        make_photo("c.jpg", white_balance=" Auto "),
+        make_photo("d.jpg", white_balance="Manual"),
+        make_photo("e.jpg", white_balance=None),
+    )
+    # La clé d'appartenance est normalisée : le filtre de groupe accepte les
+    # trois variantes de casse.
+    assert {group_key(photo, "white_balance") for photo in photos[:3]} == {"auto"}
+
+    groups = build_groups(photos)["white_balance"]
+    assert [(group.key, group.label, group.count) for group in groups] == [
+        ("auto", "auto", 3),
+        ("manual", "Manual", 1),
+        (None, UNSPECIFIED_LABEL, 1),
+    ]
+    # Le libellé par photographie reste la valeur brute.
+    assert ("white_balance", "auto", "AUTO") in photo_groups(photos[1])
+    assert ("white_balance", "auto", " Auto ") in photo_groups(photos[2])
 
 
 def test_build_groups_empty_dataset() -> None:

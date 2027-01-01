@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from datetime import UTC, datetime, timedelta, timezone
@@ -11,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from core import APP_VERSION, analysis_engine
+from core import APP_VERSION, analysis_engine, read_mode
 from core.analysis_engine import (
     AnalysisCallbacks,
     AnalysisEngine,
@@ -41,6 +42,16 @@ from readers.exiftool_reader import ExifData, ExifReadResult
 from readers.image_reader import PillowReadResult
 from rules.base_rule import BaseRule
 from tests.factories import make_photo, make_stats
+
+
+def _read_check_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == "core.analysis_engine"
+        and "Contrôle de lecture" in record.getMessage()
+    ]
+
 
 # ---------------------------------------------------------------------------
 # Fonctions utilitaires pures
@@ -76,6 +87,42 @@ def test_supported_file_types_derives_from_scan_config(default_cfg: dict[str, An
             {"scan": {"pixel_extensions": [".xyz"], "metadata_only_extensions": [".abc"]}}
         )
         == frozenset()
+    )
+
+
+def test_exiftool_chunk_size_accepts_positive_int_and_defaults_to_50() -> None:
+    assert analysis_engine._exiftool_chunk_size({"read_chunk_size": 7}) == 7
+    assert analysis_engine._exiftool_chunk_size({}) == 50
+
+
+@pytest.mark.parametrize("raw", [None, 0, -1, True, "50", 2.5])
+def test_exiftool_chunk_size_falls_back_to_50(raw: object) -> None:
+    assert analysis_engine._exiftool_chunk_size({"read_chunk_size": raw}) == 50
+
+
+@pytest.mark.parametrize(
+    ("exif_workers", "candidate_count", "chunk_size", "expected"),
+    [
+        (16, 1, 50, 1),
+        (16, 50, 50, 1),
+        (16, 51, 50, 2),
+        (16, 100, 50, 2),
+        (16, 300, 50, 6),
+        (8, 300, 50, 6),
+        (4, 300, 50, 4),
+        (16, 10, 4, 3),
+    ],
+)
+def test_exif_pool_worker_count_caps_on_useful_batches(
+    exif_workers: int,
+    candidate_count: int,
+    chunk_size: int,
+    expected: int,
+) -> None:
+    cfg = {"read_chunk_size": chunk_size}
+    assert (
+        analysis_engine._exif_pool_worker_count(exif_workers, candidate_count, cfg)
+        == expected
     )
 
 
@@ -183,6 +230,7 @@ def test_run_full_pipeline_exif_orientation_duplicates_and_callbacks(
             "SubSecTimeOriginal": "25",
             "ExposureTime": 0.01,
             "ISO": 100,
+            "Flash": 25,
         },
         "img_a_copy.jpg": {
             "FileType": "JPEG",
@@ -195,6 +243,7 @@ def test_run_full_pipeline_exif_orientation_duplicates_and_callbacks(
             "DateTimeOriginal": "2026:03:10 14:00:00",
             "ExposureTime": 0.01,
             "ISO": 100,
+            "Flash": 16,
         },
         "img_b.jpg": {
             "FileType": "JPEG",
@@ -263,9 +312,18 @@ def test_run_full_pipeline_exif_orientation_duplicates_and_callbacks(
     assert (rec_a.width_raw, rec_a.height_raw) == (80, 40)
     assert (rec_a.width_effective, rec_a.height_effective) == (40, 80)
     assert rec_a.orientation is Orientation.PORTRAIT
+    assert rec_a.flash_fired is True
+    assert by_path["img_a_copy.jpg"].flash_fired is False
+    assert by_path["img_b.jpg"].flash_fired is None
     assert rec_a.sha256_full is not None
     assert rec_a.sha256_full == by_path["img_a_copy.jpg"].sha256_full
     assert by_path["img_b.jpg"].sha256_full is None  # taille unique -> pas de SHA-256
+
+    flash_findings = [f for f in report.findings if f.rule_id == "flash_fired"]
+    assert len(flash_findings) == 1
+    assert flash_findings[0].severity is Severity.INFORMATION
+    assert flash_findings[0].scope is Scope.PHOTO
+    assert flash_findings[0].affected_files == ("img_a.jpg",)
 
     rule_ids = {f.rule_id for f in report.findings}
     assert {
@@ -276,6 +334,69 @@ def test_run_full_pipeline_exif_orientation_duplicates_and_callbacks(
         "ignored_files",
     } <= rule_ids
     assert set(emitted_findings) == rule_ids
+
+
+@pytest.mark.parametrize(
+    ("file_count", "chunk_size", "read_workers", "expected_sessions"),
+    [
+        (5, 50, 8, 1),
+        (4, 2, 8, 2),
+        (5, 2, 8, 3),
+        (5, 1, 2, 2),
+    ],
+)
+def test_run_starts_only_useful_exif_processes(
+    dataset_dir: Path,
+    default_cfg: dict[str, Any],
+    make_jpeg,
+    fake_exiftool_client,
+    monkeypatch: pytest.MonkeyPatch,
+    file_count: int,
+    chunk_size: int,
+    read_workers: int,
+    expected_sessions: int,
+) -> None:
+    for index in range(file_count):
+        make_jpeg(f"img_{index:02d}.jpg", size=(24, 16))
+    default_cfg["analysis"]["detect_exact_duplicates"] = False
+    default_cfg["exiftool"]["read_transport"] = "stay_open"
+    default_cfg["exiftool"]["read_chunk_size"] = chunk_size
+    default_cfg["exiftool"]["read_workers"] = read_workers
+
+    created_workers: list[int] = []
+    warm_up_calls: list[int] = []
+    real_from_client = analysis_engine.ExifToolReadPool.from_client
+    real_warm_up = analysis_engine.ExifToolReadPool.warm_up
+
+    def spy_from_client(
+        _cls: type[analysis_engine.ExifToolReadPool],
+        client: Any,
+        max_workers: int,
+        **kwargs: Any,
+    ) -> analysis_engine.ExifToolReadPool:
+        created_workers.append(max_workers)
+        return real_from_client(client, max_workers, **kwargs)
+
+    def spy_warm_up(self: analysis_engine.ExifToolReadPool) -> list[Any]:
+        warm_up_calls.append(self.max_workers)
+        return real_warm_up(self)
+
+    monkeypatch.setattr(
+        analysis_engine.ExifToolReadPool,
+        "from_client",
+        classmethod(spy_from_client),
+    )
+    monkeypatch.setattr(analysis_engine.ExifToolReadPool, "warm_up", spy_warm_up)
+
+    report = AnalysisEngine(
+        default_cfg, dataset_dir, client=fake_exiftool_client
+    ).run()
+
+    assert not report.is_partial
+    assert len(report.photos) == file_count
+    assert created_workers == [expected_sessions]
+    assert warm_up_calls == [expected_sessions]
+    assert 1 <= len(fake_exiftool_client.stay_open_sessions) <= expected_sessions
 
 
 def test_run_copies_all_exif_fields_orientations_and_date_stats(
@@ -306,6 +427,7 @@ def test_run_copies_all_exif_fields_orientations_and_date_stats(
             subsec="25",
             orientation_tag=6,  # 40x80 -> 80x40 (Paysage)
             white_balance="Auto",
+            flash_fired=True,
             gps=GpsData(48.0, 2.0, 35.0),
             gps_state=GpsState.OK,
             warnings=("w1",),
@@ -315,10 +437,13 @@ def test_run_copies_all_exif_fields_orientations_and_date_stats(
             file_type="JPEG",
             exposure_time_s=0.03,
             datetime_parse_failed=True,
+            flash_fired=False,
         ),
     }
 
-    def fake_read_exif(source, paths, client, cancel_check=None, on_batch_done=None):
+    def fake_read_exif(
+        source, paths, client, cancel_check=None, on_batch_done=None, **_kwargs
+    ):
         if on_batch_done is not None:
             on_batch_done(len(paths), len(paths))
         return ExifReadResult(data=exif_map, status=ExifToolRunStatus(available=True))
@@ -367,6 +492,7 @@ def test_run_copies_all_exif_fields_orientations_and_date_stats(
     assert rec_a.subsec == "25"
     assert rec_a.orientation_tag == 6
     assert rec_a.white_balance == "Auto"
+    assert rec_a.flash_fired is True
     assert rec_a.gps is not None
     assert (rec_a.gps.latitude, rec_a.gps.longitude, rec_a.gps.altitude_m) == (48.0, 2.0, 35.0)
     assert rec_a.gps_state is GpsState.OK
@@ -374,6 +500,7 @@ def test_run_copies_all_exif_fields_orientations_and_date_stats(
 
     assert by_path["b_square.jpg"].orientation is Orientation.SQUARE_OR_OTHER
     assert by_path["b_square.jpg"].datetime_original is None
+    assert by_path["b_square.jpg"].flash_fired is False
 
     # Aucune donnée EXIF inventée (None plutôt que 0 ou "").
     rec_c = by_path["c_no_exif.jpg"]
@@ -385,6 +512,7 @@ def test_run_copies_all_exif_fields_orientations_and_date_stats(
     assert rec_c.iso is None
     assert rec_c.exposure_time_s is None
     assert rec_c.datetime_original is None
+    assert rec_c.flash_fired is None
     assert rec_c.gps is None
     assert rec_c.gps_state is GpsState.ABSENT
 
@@ -504,9 +632,9 @@ def test_run_classifies_metadata_only_unsupported_and_unreadable(
     make_corrupt_file("broken.jpg", content=b"garbage-bytes")
 
     fake_exiftool_client.metadata_by_name = {
-        "raw_ok.cr2": {"FileType": "CR2", "ImageWidth": 4000, "ImageHeight": 3000},
-        "raw_no_dims.cr2": {"FileType": "CR2", "ImageWidth": 0, "ImageHeight": 3000},
-        "weird.jpg": {"FileType": "PDF", "ImageWidth": 800, "ImageHeight": 600},
+        "raw_ok.cr2": {"FileType": "cr2", "ImageWidth": 4000, "ImageHeight": 3000},
+        "raw_no_dims.cr2": {"FileType": "Cr2", "ImageWidth": 0, "ImageHeight": 3000},
+        "weird.jpg": {"FileType": "Pdf", "ImageWidth": 800, "ImageHeight": 600},
         "broken.jpg": {},
     }
 
@@ -525,13 +653,27 @@ def test_run_classifies_metadata_only_unsupported_and_unreadable(
 
     assert by_path["raw_no_dims.cr2"].read_result is ReadResult.UNREADABLE
     assert by_path["weird.jpg"].read_result is ReadResult.UNSUPPORTED
-    assert "non exploitable par l'application" in (by_path["weird.jpg"].read_error or "")
+    assert by_path["weird.jpg"].format == "PDF"
+    assert "format PDF non exploitable par l'application" in (
+        by_path["weird.jpg"].read_error or ""
+    )
     assert by_path["broken.jpg"].read_result is ReadResult.UNREADABLE
     assert report.summary.unreadable_files == 2
 
     rule_ids = {f.rule_id for f in report.findings}
     assert "metadata_only_files" in rule_ids
     assert "unreadable_file" in rule_ids
+
+
+def test_classify_read_uppercases_exif_file_type_fallback(
+    dataset_dir: Path, default_cfg: dict[str, Any]
+) -> None:
+    engine = AnalysisEngine(default_cfg, dataset_dir)
+    exif = ExifData(relative_path="raw.cr2", file_type="cr2", width=4000, height=3000)
+    read_result, _error, fmt, width, height = engine._classify_read("raw.cr2", exif, None)
+    assert read_result is ReadResult.METADATA_ONLY
+    assert fmt == "CR2"
+    assert (width, height) == (4000, 3000)
 
 
 def test_run_isolates_file_disappearing_after_scan(
@@ -587,6 +729,7 @@ def test_run_respects_image_read_config_and_isolates_decoder_exceptions(
     make_jpeg,
     fake_exiftool_client,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     make_jpeg("ok.jpg", size=(40, 30))
     make_jpeg("crash.jpg", size=(40, 30))
@@ -615,9 +758,10 @@ def test_run_respects_image_read_config_and_isolates_decoder_exceptions(
     monkeypatch.setattr(analysis_engine, "read_image", fake_read_image)
 
     errors: list[str] = []
-    report = AnalysisEngine(
-        default_cfg, dataset_dir, client=fake_exiftool_client
-    ).run(callbacks=AnalysisCallbacks(on_error=errors.append))
+    with caplog.at_level(logging.INFO, logger="core.analysis_engine"):
+        report = AnalysisEngine(
+            default_cfg, dataset_dir, client=fake_exiftool_client
+        ).run(callbacks=AnalysisCallbacks(on_error=errors.append))
 
     by_path = {p.relative_path: p for p in report.photos}
     assert configured_limits == [123_456]
@@ -629,6 +773,14 @@ def test_run_respects_image_read_config_and_isolates_decoder_exceptions(
     assert by_path["crash.jpg"].read_result is ReadResult.UNREADABLE
     assert len(errors) == 1
     assert "crash.jpg : lecture d'image en échec" in errors[0]
+    assert report.read_check is not None
+    assert report.read_check.effective == "header"
+    assert report.read_check.reason == "explicit"
+    records = _read_check_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert "header → header" in records[0].getMessage()
+    assert "reason=explicit" in records[0].getMessage()
 
 
 def test_run_with_unavailable_exiftool_keeps_pixels_and_flags_incomplete_exif(
@@ -671,6 +823,241 @@ def test_run_empty_dataset_with_ignored_files(
     assert report.summary.images_supported == 0
     assert report.summary.total_files_detected == 1
     assert [f.rule_id for f in report.findings] == ["ignored_files"]
+    assert report.read_check is not None
+    assert report.read_check.pixel_file_count == 0
+    assert report.read_check.effective == "full"
+    assert report.read_check.reason == "auto_cost_below_budget"
+
+
+def test_run_empty_dataset_with_explicit_header_logs_info_not_warning(
+    dataset_dir: Path,
+    default_cfg: dict[str, Any],
+    fake_exiftool_client,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    (dataset_dir / "readme.txt").write_text("pas une image", encoding="utf-8")
+    default_cfg["analysis"]["read_check_mode"] = "header"
+
+    with caplog.at_level(logging.INFO, logger="core.analysis_engine"):
+        report = AnalysisEngine(
+            default_cfg, dataset_dir, client=fake_exiftool_client
+        ).run()
+
+    assert report.read_check is not None
+    assert report.read_check.configured == "header"
+    assert report.read_check.effective == "header"
+    assert report.read_check.reason == "explicit"
+    assert report.read_check.pixel_file_count == 0
+    records = _read_check_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert "aucun fichier pixel à contrôler" in records[0].getMessage()
+    assert not any(r.levelno >= logging.WARNING for r in records)
+
+
+def _fake_ok_read_image(modes: list[str]) -> Any:
+    def _reader(path: Path, mode: str = "full", budget: Any = None) -> PillowReadResult:
+        modes.append(mode)
+        return PillowReadResult(
+            format="JPEG", width=40, height=30, decoded=True, error=None, bomb_warning=False
+        )
+
+    return _reader
+
+
+def test_run_auto_small_dataset_stays_full_and_never_passes_auto_to_read_image(
+    dataset_dir: Path,
+    default_cfg: dict[str, Any],
+    make_jpeg,
+    fake_exiftool_client,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    make_jpeg("a.jpg", size=(40, 30))
+    default_cfg["analysis"]["detect_exact_duplicates"] = False
+    default_cfg["analysis"]["max_workers"] = 8
+    fake_exiftool_client.metadata_by_name["a.jpg"] = {
+        "FileType": "JPEG",
+        "ImageWidth": 4000,
+        "ImageHeight": 3000,
+    }
+    modes: list[str] = []
+    monkeypatch.setattr(analysis_engine, "read_image", _fake_ok_read_image(modes))
+
+    with caplog.at_level(logging.INFO, logger="core.analysis_engine"):
+        report = AnalysisEngine(
+            default_cfg, dataset_dir, client=fake_exiftool_client
+        ).run()
+
+    assert default_cfg["analysis"]["read_check_mode"] == "auto"
+    assert report.analysis_config["analysis"]["read_check_mode"] == "auto"
+    assert report.read_check is not None
+    assert report.read_check.configured == "auto"
+    assert report.read_check.effective == "full"
+    assert report.read_check.reason == "auto_cost_below_budget"
+    assert report.read_check.pixel_file_count == 1
+    assert report.read_check.unknown_dimensions_count == 0
+    assert modes == ["full"]
+    records = _read_check_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    message = records[0].getMessage()
+    assert "auto → full" in message
+    assert "reason=auto_cost_below_budget" in message
+    assert "workers=8" in message
+    assert "cpu=" in message
+
+
+def test_run_auto_costly_dataset_switches_to_header_with_single_warning(
+    dataset_dir: Path,
+    default_cfg: dict[str, Any],
+    make_jpeg,
+    fake_exiftool_client,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    make_jpeg("big.jpg", size=(40, 30))
+    default_cfg["analysis"]["detect_exact_duplicates"] = False
+    default_cfg["analysis"]["max_workers"] = 8
+    monkeypatch.setattr(analysis_engine.os, "cpu_count", lambda: 8)
+    fake_exiftool_client.metadata_by_name["big.jpg"] = {
+        "FileType": "JPEG",
+        "ImageWidth": 6000,
+        "ImageHeight": 4000,
+    }
+    monkeypatch.setattr(read_mode, "AUTO_FULL_BUDGET_SECONDS", 0.01)
+    modes: list[str] = []
+    monkeypatch.setattr(analysis_engine, "read_image", _fake_ok_read_image(modes))
+
+    with caplog.at_level(logging.INFO, logger="core.analysis_engine"):
+        report = AnalysisEngine(
+            default_cfg, dataset_dir, client=fake_exiftool_client
+        ).run()
+
+    size_bytes = (dataset_dir / "big.jpg").stat().st_size
+    expected_estimate = size_bytes / (400 * 1024 * 1024) + (24.0 / 4.0) / 10.0 / 8
+    assert report.read_check is not None
+    assert report.read_check.configured == "auto"
+    assert report.read_check.effective == "header"
+    assert report.read_check.reason == "auto_cost_above_budget"
+    assert report.read_check.unknown_dimensions_count == 0
+    assert report.read_check.estimated_full_seconds == pytest.approx(expected_estimate)
+    assert report.read_check.budget_seconds == 0.01
+    assert modes == ["header"]
+    records = _read_check_records(caplog)
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert records[0].levelno == logging.WARNING
+    assert "auto → header" in message
+    assert "reason=auto_cost_above_budget" in message
+    assert "peut être classé OK" in message
+    assert "workers=8" in message
+    assert "cpu=8" in message
+
+
+def test_run_explicit_full_stays_full_on_costly_dataset(
+    dataset_dir: Path,
+    default_cfg: dict[str, Any],
+    make_jpeg,
+    fake_exiftool_client,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    make_jpeg("big.jpg", size=(40, 30))
+    default_cfg["analysis"]["detect_exact_duplicates"] = False
+    default_cfg["analysis"]["max_workers"] = 8
+    default_cfg["analysis"]["read_check_mode"] = "full"
+    fake_exiftool_client.metadata_by_name["big.jpg"] = {
+        "FileType": "JPEG",
+        "ImageWidth": 6000,
+        "ImageHeight": 4000,
+    }
+    monkeypatch.setattr(read_mode, "AUTO_FULL_BUDGET_SECONDS", 0.001)
+    modes: list[str] = []
+    monkeypatch.setattr(analysis_engine, "read_image", _fake_ok_read_image(modes))
+
+    with caplog.at_level(logging.INFO, logger="core.analysis_engine"):
+        report = AnalysisEngine(
+            default_cfg, dataset_dir, client=fake_exiftool_client
+        ).run()
+
+    assert report.read_check is not None
+    assert report.read_check.configured == "full"
+    assert report.read_check.effective == "full"
+    assert report.read_check.reason == "explicit"
+    assert report.read_check.estimated_full_seconds > report.read_check.budget_seconds
+    assert modes == ["full"]
+    records = _read_check_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert "full → full" in records[0].getMessage()
+
+
+def test_run_auto_with_unavailable_exiftool_counts_unknown_dimensions_and_is_conservative(
+    dataset_dir: Path,
+    default_cfg: dict[str, Any],
+    make_jpeg,
+    fake_exiftool_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_jpeg("a.jpg", size=(40, 30))
+    make_jpeg("b.jpg", size=(40, 30))
+    default_cfg["analysis"]["detect_exact_duplicates"] = False
+    default_cfg["analysis"]["max_workers"] = 8
+    monkeypatch.setattr(analysis_engine.os, "cpu_count", lambda: 8)
+    fake_exiftool_client.available = False
+    modes: list[str] = []
+    monkeypatch.setattr(analysis_engine, "read_image", _fake_ok_read_image(modes))
+
+    engine = AnalysisEngine(default_cfg, dataset_dir, client=fake_exiftool_client)
+    report = engine.run()
+
+    assert report.read_check is not None
+    assert report.read_check.pixel_file_count == 2
+    assert report.read_check.unknown_dimensions_count == 2
+    assert report.read_check.effective == "full"
+    assert modes == ["full", "full"]
+    assert "auto" not in modes
+
+    # Coût forfaitaire 12 Mpx par fichier (JPEG draft, 8 slots) : 0,075 s + I/O.
+    modes.clear()
+    monkeypatch.setattr(read_mode, "AUTO_FULL_BUDGET_SECONDS", 0.05)
+    report_header = engine.run()
+    assert report_header.read_check is not None
+    assert report_header.read_check.effective == "header"
+    assert report_header.read_check.reason == "auto_cost_above_budget"
+    assert report_header.read_check.unknown_dimensions_count == 2
+    assert modes == ["header", "header"]
+
+
+def test_run_passes_os_cpu_count_to_cap_auto_estimation(
+    dataset_dir: Path,
+    default_cfg: dict[str, Any],
+    make_jpeg,
+    fake_exiftool_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_jpeg("a.jpg", size=(40, 30))
+    default_cfg["analysis"]["detect_exact_duplicates"] = False
+    default_cfg["analysis"]["max_workers"] = 8
+    monkeypatch.setattr(analysis_engine.os, "cpu_count", lambda: 2)
+    fake_exiftool_client.metadata_by_name["a.jpg"] = {
+        "FileType": "JPEG",
+        "ImageWidth": 4000,
+        "ImageHeight": 3000,
+    }
+    modes: list[str] = []
+    monkeypatch.setattr(analysis_engine, "read_image", _fake_ok_read_image(modes))
+
+    report = AnalysisEngine(
+        default_cfg, dataset_dir, client=fake_exiftool_client
+    ).run()
+
+    size_bytes = (dataset_dir / "a.jpg").stat().st_size
+    expected = size_bytes / (400 * 1024 * 1024) + (12.0 / 4.0) / 10.0 / 2
+    assert report.read_check is not None
+    assert report.read_check.unknown_dimensions_count == 0
+    assert report.read_check.estimated_full_seconds == pytest.approx(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -743,6 +1130,52 @@ def test_run_cancelled_mid_pipeline_skips_rules(
     assert cancelled_events == [True]
 
 
+def test_run_cancelled_during_exif_still_records_read_check_with_info_only(
+    dataset_dir: Path,
+    default_cfg: dict[str, Any],
+    make_jpeg,
+    fake_exiftool_client,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    make_jpeg("a.jpg")
+    default_cfg["analysis"]["detect_exact_duplicates"] = False
+    # Un coût forfaitaire (repli 12 Mpx) dépassant le budget abaissé : la
+    # décision vaudrait "header", mais Pillow ne doit pas tourner après annulation.
+    monkeypatch.setattr(read_mode, "AUTO_FULL_BUDGET_SECONDS", 0.001)
+    called: list[str] = []
+    monkeypatch.setattr(
+        analysis_engine,
+        "read_image",
+        lambda path, mode="full", budget=None: called.append(mode),
+    )
+    exif_entered = threading.Event()
+    engine = AnalysisEngine(default_cfg, dataset_dir, client=fake_exiftool_client)
+    real_read_exif = engine._read_exif
+
+    def _read_exif_then_arm_cancel(*args, **kwargs):
+        exif_entered.set()
+        return real_read_exif(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_read_exif", _read_exif_then_arm_cancel)
+
+    with caplog.at_level(logging.INFO, logger="core.analysis_engine"):
+        report = engine.run(cancel_check=exif_entered.is_set)
+
+    assert report.is_partial is True
+    assert report.read_check is not None
+    assert report.read_check.effective == "header"
+    assert report.read_check.reason == "auto_cost_above_budget"
+    assert report.read_check.unknown_dimensions_count == 1
+    assert called == []
+    records = _read_check_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    message = records[0].getMessage()
+    assert "lecture Pillow non exécutée (analyse annulée)" in message
+    assert not any(r.levelno >= logging.WARNING for r in records)
+
+
 def test_run_stops_submitting_pillow_tasks_after_cancellation(
     dataset_dir: Path,
     default_cfg: dict[str, Any],
@@ -779,6 +1212,8 @@ def test_run_stops_submitting_pillow_tasks_after_cancellation(
     assert cancelled_events == [True]
     assert 1 <= len(started) <= 2
     assert "c.jpg" not in started and "d.jpg" not in started
+    assert report.read_check is not None
+    assert report.read_check.effective in ("full", "header")
 
 
 def test_write_json_atomic_fsyncs_parent_directory_after_replace(
@@ -922,7 +1357,12 @@ def test_run_cancelled_during_duplicates_skips_full_sha256_and_rules(
     verify_calls: list[bool] = []
 
     def fake_scan_duplicates(
-        identities, detect, cancel_check=None, on_progress=None, verify_identity=False
+        identities,
+        detect,
+        cancel_check=None,
+        on_progress=None,
+        verify_identity=False,
+        max_workers=None,
     ):
         verify_calls.append(verify_identity)
         result = real_scan_duplicates(
@@ -931,6 +1371,7 @@ def test_run_cancelled_during_duplicates_skips_full_sha256_and_rules(
             cancel_check=cancel_check,
             on_progress=on_progress,
             verify_identity=verify_identity,
+            max_workers=max_workers,
         )
         stop_event.set()
         return result
@@ -1355,14 +1796,19 @@ def test_cli_main_writes_valid_json_and_handles_invalid_inputs(
     assert empty_rc == 2
     assert not out_json.exists()
 
-    # Dossier valide -> JSON v2 écrit atomiquement (UTF-8 sans BOM).
+    # Dossier valide -> JSON v1 écrit atomiquement (UTF-8 sans BOM).
     make_jpeg("photo.jpg")
     ok_rc = engine_cli_main([str(dataset_dir), "--json", str(out_json)])
     assert ok_rc == 0
     raw = out_json.read_bytes()
     assert not raw.startswith(b"\xef\xbb\xbf")
     payload = json.loads(raw.decode("utf-8"))
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 1
     assert payload["app_version"] == APP_VERSION
     assert payload["summary"]["images_supported"] == 1
     assert payload["photos"][0]["relative_path"] == "photo.jpg"
+    assert payload["read_check"] is not None
+    assert payload["read_check"]["configured"] == "auto"
+    assert payload["read_check"]["effective"] == "full"
+    assert payload["read_check"]["reason"] == "auto_cost_below_budget"
+    assert len(payload["read_check"]) == 7

@@ -69,6 +69,7 @@ from core.models import (
     PreparationSummary,
     ReadResult,
 )
+from core.parallelism import map_bounded_ordered, resolve_worker_plan
 from core.paths import validate_dataset_name
 from readers.file_fingerprint import (
     FINGERPRINT_ALGORITHM,
@@ -91,8 +92,8 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 3
-MANIFEST_SCHEMA_VERSION = 2
+PLAN_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 1
 PLAN_FILENAME = "preparation_plan.json"
 MAPPING_FILENAME = "rename_mapping.csv"
 MANIFEST_FILENAME = "preparation_manifest.json"
@@ -764,6 +765,28 @@ def _planned_from_json(entry: Any) -> PlannedOperation:
     )
 
 
+def _validate_start_index(value: Any) -> int:
+    """Valide le numéro de départ du renommage (entier >= 0, bool refusé)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PreparationRefusedError(
+            "Le numéro de départ du renommage doit être un entier >= 0 "
+            f"(reçu {value!r})."
+        )
+    return value
+
+
+def rename_numbering_width(minimum_digits: int, count: int, start_index: int = 1) -> int:
+    """Largeur de remplissage des numéros pour ``count`` photos dès ``start_index``.
+
+    Alignée sur le dernier numéro attribué :
+    ``max(minimum_digits, len(str(start_index + count - 1)))``.
+    Retourne ``minimum_digits`` si ``count <= 0``.
+    """
+    if count <= 0:
+        return minimum_digits
+    return max(minimum_digits, len(str(start_index + count - 1)))
+
+
 def _rename_sort_key(
     photo: PhotoRecord,
     refine_fn: Callable[[datetime, str | None], datetime] | None = None,
@@ -1055,6 +1078,7 @@ class DatasetPreparer:
         decisions: DecisionSnapshot,
         *,
         keep_names: bool = False,
+        start_index: int = 1,
     ) -> PreparationPlan:
         """Construit le plan complet avec précontrôle de chaque fichier.
 
@@ -1062,16 +1086,21 @@ class DatasetPreparer:
         renommages en ordre topologique. Avec ``keep_names=True``, les photos
         conservées gardent leur nom (``already_done=True``) et un
         ``dataset_name`` vide ou invalide se replie sur
-        ``report.default_dataset_name`` puis ``"dataset"``.
+        ``report.default_dataset_name`` puis ``"dataset"``. Avec
+        ``keep_names=False``, la numérotation des photos conservées démarre à
+        ``start_index`` (entier >= 0, défaut 1) et la largeur de remplissage
+        suit le dernier numéro attribué.
 
         Lève :class:`RenamingConflictError` sur conflit de destination et
         :class:`PreparationRefusedError` si aucune photo n'est conservée, si
         une photo illisible ou non supportée est marquée conservée, s'il manque
         des décisions par rapport au rapport, s'il reste des statuts
-        « À examiner » (si ``reject_if_pending_review`` vaut vrai) ou si
-        ``dataset_name`` est invalide avec ``keep_names=False``.
+        « À examiner » (si ``reject_if_pending_review`` vaut vrai), si
+        ``start_index`` est invalide ou si ``dataset_name`` est invalide avec
+        ``keep_names=False``.
         """
         prep = self._config.get("preparation", {})
+        start_index = _validate_start_index(start_index)
         to_review = decisions.to_review_paths()
         if bool(prep.get("reject_if_pending_review", True)) and to_review:
             raise PreparationRefusedError(
@@ -1140,9 +1169,9 @@ class DatasetPreparer:
             min_digits = _require_int_setting(
                 prep.get("minimumdigits", 2), "minimumdigits", minimum=1
             )
-            width = max(min_digits, len(str(len(kept))))
+            width = rename_numbering_width(min_digits, len(kept), start_index)
             ordered_kept = sorted(kept, key=lambda p: _rename_sort_key(p, refine_with_subsec))
-            for index, photo in enumerate(ordered_kept, start=1):
+            for index, photo in enumerate(ordered_kept, start=start_index):
                 rename_destinations[os.path.normcase(photo.relative_path)] = (
                     f"{name}_{index:0{width}d}{photo.extension}"
                 )
@@ -1156,16 +1185,28 @@ class DatasetPreparer:
         for photo in sorted(unusable, key=lambda p: p.relative_path):
             moves.append((photo, f"{self._unreadable_rel}/{photo.relative_path}", "unusable"))
 
-        preflight_moves: list[PlannedOperation] = [
-            self._preflight_operation(photo, destination, decision_status)
-            for photo, destination, decision_status in moves
-        ]
-        preflight_renames: dict[str, PlannedOperation] = {}
-        for photo in ordered_kept:
-            key = os.path.normcase(photo.relative_path)
-            preflight_renames[key] = self._preflight_operation(
-                photo, rename_destinations[key], "kept"
+        all_jobs: list[tuple[PhotoRecord, str, str]] = list(moves)
+        all_jobs.extend(
+            (
+                photo,
+                rename_destinations[os.path.normcase(photo.relative_path)],
+                "kept",
             )
+            for photo in ordered_kept
+        )
+        outcome = map_bounded_ordered(
+            lambda job: self._preflight_operation(*job),
+            all_jobs,
+            max_workers=resolve_worker_plan(self._config).io_workers,
+        )
+        move_count = len(moves)
+        preflight_moves = list(outcome.items[:move_count])
+        preflight_renames = {
+            os.path.normcase(photo.relative_path): op
+            for photo, op in zip(
+                ordered_kept, outcome.items[move_count:], strict=True
+            )
+        }
 
         ready_rename_keys = {
             key

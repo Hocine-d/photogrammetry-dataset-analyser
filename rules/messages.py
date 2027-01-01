@@ -144,6 +144,13 @@ MESSAGES: Mapping[str, RuleMessages] = {
         message="Vitesse d'obturation de {exposure}, lente par rapport à la médiane du dataset ({median}).",
         recommendation="Une vitesse lente accroît le risque de flou de bougé.",
     ),
+    "flash_fired": RuleMessages(
+        message="Flash déclenché lors de la prise de vue.",
+        recommendation=(
+            "L'usage du flash peut entraîner des variations d'éclairage, "
+            "d'ombres ou de reflets entre les vues (à vérifier sauf utilisation volontaire)."
+        ),
+    ),
     "exposure_distribution": RuleMessages(
         message="Distribution des paramètres d'exposition établie sur {count} photographies.",
     ),

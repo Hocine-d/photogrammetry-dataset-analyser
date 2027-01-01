@@ -69,8 +69,52 @@ def test_load_config_absent_file_returns_frozen_defaults(tmp_path: Path) -> None
 
 def test_shipped_settings_file_is_valid() -> None:
     config = load_config(settings_path())
-    assert config["analysis"]["read_check_mode"] == "full"
+    assert config["analysis"]["read_check_mode"] == "auto"
     assert config["scan"]["pixel_extensions"][0] == ".jpg"
+
+
+def test_read_check_mode_defaults_to_auto(tmp_path: Path) -> None:
+    assert default_config()["analysis"]["read_check_mode"] == "auto"
+    assert load_config(tmp_path / "absent.json")["analysis"]["read_check_mode"] == "auto"
+
+
+def test_user_settings_without_read_check_mode_inherits_auto(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps({"schema_version": 1, "analysis": {"max_workers": 2}}),
+        encoding="utf-8",
+    )
+    config = load_config(settings)
+    assert config["analysis"]["read_check_mode"] == "auto"
+    assert config["analysis"]["max_workers"] == 2
+
+
+@pytest.mark.parametrize("explicit_mode", ["full", "header"])
+def test_user_settings_explicit_read_check_mode_is_preserved(
+    tmp_path: Path, explicit_mode: str
+) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps({"schema_version": 1, "analysis": {"read_check_mode": explicit_mode}}),
+        encoding="utf-8",
+    )
+    config = load_config(settings)
+    assert config["analysis"]["read_check_mode"] == explicit_mode
+
+
+@pytest.mark.parametrize("mode", ["auto", "full", "header"])
+def test_validate_config_accepts_read_check_modes(mode: str) -> None:
+    config = default_config()
+    config["analysis"]["read_check_mode"] = mode
+    validate_config(config)
+
+
+@pytest.mark.parametrize("mode", ["partial", "AUTO", " full ", None, ""])
+def test_validate_config_rejects_invalid_read_check_modes(mode: Any) -> None:
+    config = default_config()
+    config["analysis"]["read_check_mode"] = mode
+    with pytest.raises(ConfigError):
+        validate_config(config)
 
 
 def test_load_config_merges_user_file(tmp_path: Path) -> None:
@@ -231,3 +275,45 @@ def test_analysis_config_view_keeps_only_scan_and_analysis() -> None:
     assert isinstance(view, MappingProxyType)
     assert isinstance(view["analysis"], MappingProxyType)
     assert isinstance(view["scan"]["pixel_extensions"], tuple)
+    assert view["analysis"]["read_check_mode"] == "auto"
+
+
+def test_parallelism_and_exiftool_pool_defaults_are_valid() -> None:
+    cfg = default_config()
+    assert cfg["analysis"]["io_workers"] is None
+    assert cfg["exiftool"]["read_transport"] == "stay_open"
+    assert cfg["exiftool"]["read_workers"] is None
+    assert cfg["exiftool"]["write_workers"] is None
+    assert cfg["exiftool"]["read_chunk_size"] == 50
+    assert cfg["exiftool"]["stay_open_timeout_seconds"] == 30.0
+    validate_config(cfg)
+
+    cfg["exiftool"]["read_transport"] = "batch"
+    cfg["analysis"]["max_workers"] = 4
+    cfg["exiftool"]["read_workers"] = 8
+    cfg["exiftool"]["write_workers"] = 2
+    cfg["analysis"]["io_workers"] = 6
+    validate_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("analysis", "io_workers", 0),
+        ("analysis", "io_workers", True),
+        ("exiftool", "read_transport", "process"),
+        ("exiftool", "read_workers", 0),
+        ("exiftool", "write_workers", True),
+        ("exiftool", "read_chunk_size", 0),
+        ("exiftool", "read_chunk_size", 2001),
+        ("exiftool", "stay_open_timeout_seconds", 0),
+        ("exiftool", "stay_open_timeout_seconds", -1.0),
+    ],
+)
+def test_new_parallelism_keys_reject_invalid_values(
+    section: str, key: str, value: object
+) -> None:
+    cfg = default_config()
+    cfg[section][key] = value
+    with pytest.raises(ConfigError):
+        validate_config(cfg)

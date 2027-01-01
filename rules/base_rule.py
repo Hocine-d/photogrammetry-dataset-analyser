@@ -67,7 +67,10 @@ SWAP_ORIENTATION_TAGS = frozenset({5, 6, 7, 8})
 def lens_group(photo: PhotoRecord) -> tuple[str | None, str | None]:
     if not photo.lens_model:
         return None, None
-    return normalize_text_key(photo.lens_model), photo.lens_model
+    key = normalize_text_key(photo.lens_model)
+    if not key:
+        return None, None
+    return key, photo.lens_model
 
 
 def focal_group(photo: PhotoRecord, rounding_mm: float) -> tuple[float | None, float]:
@@ -79,9 +82,18 @@ def focal_group(photo: PhotoRecord, rounding_mm: float) -> tuple[float | None, f
 
 
 def white_balance_group(photo: PhotoRecord) -> tuple[str | None, str | None]:
+    """Clé et libellé de balance des blancs.
+
+    La clé est normalisée (casse et espaces, comme pour les objectifs) afin
+    que « Auto », « auto » et « AUTO » forment un seul groupe ; le libellé
+    d'affichage conserve la valeur brute.
+    """
     if not photo.white_balance:
         return None, None
-    return photo.white_balance, photo.white_balance
+    key = normalize_text_key(photo.white_balance)
+    if not key:
+        return None, None
+    return key, photo.white_balance
 
 
 def dimension_group(photo: PhotoRecord) -> tuple[tuple[int, int] | None, str | None]:

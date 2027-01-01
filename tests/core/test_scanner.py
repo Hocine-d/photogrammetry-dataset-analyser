@@ -19,15 +19,64 @@ def touch(path: Path, content: bytes = b"x") -> Path:
     return path
 
 
+class _DirEntryProxy:
+    """Proxy de ``os.DirEntry`` surchargeant ``stat`` / ``is_symlink`` pour une cible."""
+
+    def __init__(self, real_entry: object, target: Path, overrides: dict[str, object]) -> None:
+        self._real = real_entry
+        self._target = target
+        self._overrides = overrides
+        self.name = real_entry.name  # type: ignore[attr-defined]
+
+    def _is_target(self) -> bool:
+        return Path(self._real.path) == self._target  # type: ignore[attr-defined]
+
+    def is_symlink(self) -> bool:
+        if self._is_target() and "is_symlink" in self._overrides:
+            return bool(self._overrides["is_symlink"])
+        return bool(self._real.is_symlink())  # type: ignore[attr-defined]
+
+    def stat(self, *, follow_symlinks: bool = True):
+        if self._is_target():
+            if "stat_error" in self._overrides:
+                raise self._overrides["stat_error"]  # type: ignore[misc]
+            if "lstat_mode" in self._overrides:
+                return SimpleNamespace(st_mode=self._overrides["lstat_mode"])
+        return self._real.stat(follow_symlinks=follow_symlinks)  # type: ignore[attr-defined]
+
+
+class _ScandirProxy:
+    def __init__(self, real_it: object, target: Path, overrides: dict[str, object]) -> None:
+        self._real = real_it
+        self._target = target
+        self._overrides = overrides
+
+    def __enter__(self) -> _ScandirProxy:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._real.close()  # type: ignore[attr-defined]
+
+    def __iter__(self):
+        for entry in self._real:  # type: ignore[union-attr]
+            yield _DirEntryProxy(entry, self._target, self._overrides)
+
+
+def _patch_scandir_entry(
+    monkeypatch: pytest.MonkeyPatch, entry: Path, overrides: dict[str, object]
+) -> None:
+    real_scandir = os.scandir
+
+    def fake_scandir(path):
+        if Path(path) == entry.parent:
+            return _ScandirProxy(real_scandir(path), entry, overrides)
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+
 def _fake_lstat_mode(monkeypatch: pytest.MonkeyPatch, entry: Path, mode: int) -> None:
-    real_lstat = os.lstat
-
-    def fake_lstat(path):
-        if Path(path) == entry:
-            return SimpleNamespace(st_mode=mode)
-        return real_lstat(path)
-
-    monkeypatch.setattr(os, "lstat", fake_lstat)
+    _patch_scandir_entry(monkeypatch, entry, {"lstat_mode": mode})
 
 
 def _fake_symlink(
@@ -37,14 +86,9 @@ def _fake_symlink(
     target_mode: int | None = None,
     stat_error: BaseException | None = None,
 ) -> None:
-    """Simule un lien symbolique (``lstat``/``stat``) sans privilège Windows."""
-    real_lstat = os.lstat
+    """Simule un lien symbolique (``DirEntry.is_symlink`` / ``stat``) sans privilège Windows."""
     real_stat = os.stat
-
-    def fake_lstat(path):
-        if Path(path) == link:
-            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
-        return real_lstat(path)
+    _patch_scandir_entry(monkeypatch, link, {"is_symlink": True})
 
     def fake_stat(path):
         if Path(path) == link:
@@ -54,7 +98,6 @@ def _fake_symlink(
             return SimpleNamespace(st_mode=target_mode)
         return real_stat(path)
 
-    monkeypatch.setattr(os, "lstat", fake_lstat)
     monkeypatch.setattr(os, "stat", fake_stat)
 
 
@@ -147,14 +190,9 @@ def test_scan_propagates_lstat_access_error(
 ) -> None:
     touch(tmp_path / "a.jpg")
     secret = touch(tmp_path / "secret.jpg")
-    real_lstat = os.lstat
-
-    def fake_lstat(path):
-        if Path(path) == secret:
-            raise PermissionError("accès refusé")
-        return real_lstat(path)
-
-    monkeypatch.setattr(os, "lstat", fake_lstat)
+    _patch_scandir_entry(
+        monkeypatch, secret, {"stat_error": PermissionError("accès refusé")}
+    )
     with pytest.raises(PermissionError, match="accès refusé"):
         scan_dataset(tmp_path, default_config())
 
@@ -175,14 +213,9 @@ def test_scan_ignores_entry_deleted_between_iterdir_and_lstat(
 ) -> None:
     touch(tmp_path / "kept.jpg")
     vanished = touch(tmp_path / "vanished.jpg")
-    real_lstat = os.lstat
-
-    def fake_lstat(path):
-        if Path(path) == vanished:
-            raise FileNotFoundError("entrée supprimée")
-        return real_lstat(path)
-
-    monkeypatch.setattr(os, "lstat", fake_lstat)
+    _patch_scandir_entry(
+        monkeypatch, vanished, {"stat_error": FileNotFoundError("entrée supprimée")}
+    )
 
     result = scan_dataset(tmp_path, default_config())
 

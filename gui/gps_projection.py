@@ -13,16 +13,40 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 
-from core.models import GpsData, GpsState, PhotoRecord
+from core.models import GpsData, GpsState, PhotoRecord, is_naive_datetime
+from core.time_range import SESSION_MIN_GAP_SECONDS, adaptive_session_gaps_by_base
 
 # Paramètres de l'ellipsoïde WGS84 (mètres)
 _WGS84_A = 6_378_137.0
 _WGS84_F = 1.0 / 298.257223563
 _WGS84_E2 = _WGS84_F * (2.0 - _WGS84_F)
+
+
+def _default_session_gaps() -> Mapping[str, float]:
+    return MappingProxyType(
+        {
+            "naive": SESSION_MIN_GAP_SECONDS,
+            "offset-aware": SESSION_MIN_GAP_SECONDS,
+        }
+    )
+
+
+def _resolve_session_gaps(
+    photos: Sequence[PhotoRecord],
+    session_gap_s: float | None,
+    *,
+    fallback: Mapping[str, float] | None = None,
+) -> Mapping[str, float]:
+    if session_gap_s is not None:
+        gap = float(session_gap_s)
+        return MappingProxyType({"naive": gap, "offset-aware": gap})
+    if fallback is not None:
+        return MappingProxyType(dict(fallback))
+    return adaptive_session_gaps_by_base(photos)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +95,9 @@ class GpsProjectionResult:
     cluster_max_north_m: float
     min_altitude_m: float | None
     max_altitude_m: float | None
+    session_gaps_by_base: Mapping[str, float] = field(
+        default_factory=_default_session_gaps
+    )
 
     @property
     def has_points(self) -> bool:
@@ -83,11 +110,6 @@ class GpsProjectionResult:
     @property
     def cluster_span_north_m(self) -> float:
         return max(0.0, self.cluster_max_north_m - self.cluster_min_north_m)
-
-
-def _is_naive_datetime(dt: datetime) -> bool:
-    """Vrai si ``dt`` est naïf selon Python (cf. ``core.models._is_naive_datetime``)."""
-    return dt.tzinfo is None or dt.utcoffset() is None
 
 
 def _refine_datetime(dt: datetime, subsec: str | None) -> datetime:
@@ -215,7 +237,7 @@ def _build_track_segments(
     photos: Sequence[PhotoRecord],
     plotted_paths: frozenset[str],
     *,
-    session_gap_s: float = 900.0,
+    session_gaps_by_base: Mapping[str, float],
 ) -> tuple[tuple[str, ...], ...]:
     """Construit des polylignes chronologiques par base temporelle compatible."""
     naive_entries: list[tuple[datetime, str]] = []
@@ -225,13 +247,17 @@ def _build_track_segments(
         if photo.relative_path not in plotted_paths or photo.datetime_original is None:
             continue
         refined = _refine_datetime(photo.datetime_original, photo.subsec)
-        target = naive_entries if _is_naive_datetime(refined) else aware_entries
+        target = naive_entries if is_naive_datetime(refined) else aware_entries
         target.append((refined, photo.relative_path))
 
     segments: list[tuple[str, ...]] = []
-    for group in (aware_entries, naive_entries):
+    for base_name, group in (
+        ("offset-aware", aware_entries),
+        ("naive", naive_entries),
+    ):
         if len(group) < 2:
             continue
+        session_gap_s = session_gaps_by_base.get(base_name, SESSION_MIN_GAP_SECONDS)
         group.sort(key=lambda item: (item[0], item[1]))
         current: list[str] = [group[0][1]]
         prev_dt = group[0][0]
@@ -258,7 +284,7 @@ def _summarize_projection(
     missing_count: int,
     incomplete_count: int,
     invalid_count: int,
-    session_gap_s: float,
+    session_gaps_by_base: Mapping[str, float],
 ) -> GpsProjectionResult:
     points_tuple = tuple(sorted(projected, key=lambda pt: pt.relative_path))
     if not points_tuple:
@@ -283,6 +309,7 @@ def _summarize_projection(
             cluster_max_north_m=0.0,
             min_altitude_m=None,
             max_altitude_m=None,
+            session_gaps_by_base=session_gaps_by_base,
         )
 
     points_map = MappingProxyType({pt.relative_path: pt for pt in points_tuple})
@@ -297,7 +324,9 @@ def _summarize_projection(
 
     plotted_paths = frozenset(points_map.keys())
     tracks = _build_track_segments(
-        valid_photos, plotted_paths, session_gap_s=session_gap_s
+        valid_photos,
+        plotted_paths,
+        session_gaps_by_base=session_gaps_by_base,
     )
 
     return GpsProjectionResult(
@@ -321,15 +350,23 @@ def _summarize_projection(
         cluster_max_north_m=max(c_norths),
         min_altitude_m=min(altitudes) if altitudes else None,
         max_altitude_m=max(altitudes) if altitudes else None,
+        session_gaps_by_base=session_gaps_by_base,
     )
 
 
 def project_photos(
     photos: Sequence[PhotoRecord],
     *,
-    session_gap_s: float = 900.0,
+    session_gap_s: float | None = None,
 ) -> GpsProjectionResult:
-    """Projette toutes les photographies ayant des coordonnées GPS valides."""
+    """Projette toutes les photographies ayant des coordonnées GPS valides.
+
+    Lorsque ``session_gap_s`` vaut ``None`` (défaut), le seuil de coupure des
+    trajectoires est calculé par base temporelle sur l'ensemble de ``photos``
+    via :func:`core.time_range.adaptive_session_gaps_by_base`
+    (``max(30 min, 4 × médiane haute)``).
+    """
+    gaps_by_base = _resolve_session_gaps(photos, session_gap_s)
     missing_count = 0
     incomplete_count = 0
     invalid_count = 0
@@ -356,7 +393,7 @@ def project_photos(
             missing_count=missing_count,
             incomplete_count=incomplete_count,
             invalid_count=invalid_count,
-            session_gap_s=session_gap_s,
+            session_gaps_by_base=gaps_by_base,
         )
 
     origin = _compute_median_origin(
@@ -404,7 +441,7 @@ def project_photos(
         missing_count=missing_count,
         incomplete_count=incomplete_count,
         invalid_count=invalid_count,
-        session_gap_s=session_gap_s,
+        session_gaps_by_base=gaps_by_base,
     )
 
 
@@ -412,12 +449,15 @@ def filter_projection(
     base: GpsProjectionResult,
     photos: Sequence[PhotoRecord],
     *,
-    session_gap_s: float = 900.0,
+    session_gap_s: float | None = None,
 ) -> GpsProjectionResult:
-    """Filtre une projection existante en conservant son origine locale fixe."""
+    """Filtre une projection existante en conservant son origine et ses seuils de session."""
     if base.origin is None:
         return project_photos(photos, session_gap_s=session_gap_s)
 
+    gaps_by_base = _resolve_session_gaps(
+        photos, session_gap_s, fallback=base.session_gaps_by_base
+    )
     missing_count = 0
     incomplete_count = 0
     invalid_count = 0
@@ -476,7 +516,7 @@ def filter_projection(
         missing_count=missing_count,
         incomplete_count=incomplete_count,
         invalid_count=invalid_count,
-        session_gap_s=session_gap_s,
+        session_gaps_by_base=gaps_by_base,
     )
 
 

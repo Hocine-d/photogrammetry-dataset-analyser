@@ -39,6 +39,7 @@ from config import deep_merge, default_config, validate_config
 from core import APP_VERSION
 from core.exceptions import ConfigError
 from core.immutable import to_plain
+from core.read_mode import AUTO_FULL_BUDGET_SECONDS
 from gui import ACCENT_SOFT, MUTED
 
 #: Champs d'analyse : (section, clé, libellé, type, mini, maxi, décimales).
@@ -57,7 +58,7 @@ _ANALYSIS_FIELDS: tuple[tuple[str, str, str, str, float, float, int], ...] = (
     ("analysis", "regularity_significant_coverage", "Couverture significative", "double", 0.01, 1.0, 2),
     ("analysis", "max_image_pixels", "Limite de pixels Pillow", "int", 1_000, 1_000_000_000, 0),
     ("analysis", "max_decode_memory_mb", "Budget mémoire de décodage (Mo)", "int", 64, 65536, 0),
-    ("analysis", "read_check_mode", "Contrôle de lecture", "choice:full,header", 0, 0, 0),
+    ("analysis", "read_check_mode", "Contrôle de lecture", "choice:auto,full,header", 0, 0, 0),
 )
 
 _ANALYSIS_STEPS: dict[str, float] = {
@@ -73,8 +74,17 @@ _ANALYSIS_STEPS: dict[str, float] = {
 
 _ANALYSIS_TOOLTIPS: dict[str, str] = {
     "read_check_mode": (
-        "full : décode chaque image en mémoire (détecte les fichiers tronqués). "
-        "header : contrôle l'en-tête uniquement (plus rapide)."
+        "auto (défaut) : estime le coût du contrôle complet sur le dataset "
+        "(format, dimensions, taille, mémoire, cœurs)\n"
+        f"et bascule en header si l'estimation dépasse ~{AUTO_FULL_BUDGET_SECONDS:g} s "
+        "(repli prudent vers 12 Mpx si ExifTool est indisponible).\n"
+        "full : décode chaque image (draft 1/8 pour JPEG/MPO ; détecte les "
+        "fichiers tronqués dans le flux).\n"
+        "header : contrôle l'en-tête uniquement (plus rapide en CPU/mémoire ; "
+        "ne détecte pas les JPEG tronqués après l'en-tête,\n"
+        "qui peuvent être classés OK ; pour PNG/WebP lit aussi tout le fichier).\n"
+        "full et header explicites s'appliquent toujours de force. "
+        "Les réglages déjà enregistrés sont conservés tels quels."
     ),
     "max_image_pixels": (
         "Seuil anti-bombe de décompression Pillow (entre 1 000 et 1 000 000 000 px ; "
@@ -227,6 +237,20 @@ class SettingsDialog(QDialog):
         analysis_form.addRow(self._duplicates)
         self._widgets[("analysis", "detect_exact_duplicates")] = self._duplicates
 
+        reset_row = QHBoxLayout()
+        reset_row.setContentsMargins(0, 8, 0, 0)
+        reset_row.addStretch(1)
+        self._reset_all_button = QPushButton("Tout réinitialiser")
+        self._reset_all_button.setObjectName("resetAllButton")
+        self._reset_all_button.setToolTip(
+            "Réinitialise les 20 champs exposés des onglets Analyse, "
+            "Préparation & rapports et Logiciels externes aux valeurs par défaut. "
+            "Les autres clés sont conservées et rien n'est enregistré avant OK."
+        )
+        self._reset_all_button.clicked.connect(self._reset_to_defaults)
+        reset_row.addWidget(self._reset_all_button)
+        analysis_form.addRow(reset_row)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -367,24 +391,21 @@ class SettingsDialog(QDialog):
     def _connect_dirty_tracking(self) -> None:
         """Marque un champ modifié uniquement après l'initialisation des widgets."""
         for field, widget in self._widgets.items():
+            signal: Any
             if isinstance(widget, QComboBox):
-                widget.currentIndexChanged.connect(
-                    lambda _index, field=field: self._dirty.add(field)
-                )
+                signal = widget.currentIndexChanged
             elif isinstance(widget, QCheckBox):
-                widget.stateChanged.connect(
-                    lambda _state, field=field: self._dirty.add(field)
-                )
+                signal = widget.stateChanged
             elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
-                widget.valueChanged.connect(
-                    lambda _value, field=field: self._dirty.add(field)
-                )
+                signal = widget.valueChanged
             elif isinstance(widget, QLineEdit):
-                widget.textChanged.connect(
-                    lambda _text, field=field: self._dirty.add(field)
-                )
+                signal = widget.textChanged
             else:
                 raise TypeError(f"Type de widget non pris en charge : {type(widget).__name__}")
+            signal.connect(lambda _value, field=field: self._dirty.add(field))
+            # Branché après le marquage ``_dirty`` pour lire l'état à jour.
+            signal.connect(lambda *_args: self._update_reset_button_state())
+        self._update_reset_button_state()
 
     @staticmethod
     def _clean_executable_text(raw: str) -> str | None:
@@ -423,6 +444,66 @@ class SettingsDialog(QDialog):
         if path:
             line_edit.setText(path)
 
+    @staticmethod
+    def _widget_value(widget: Any) -> Any:
+        if isinstance(widget, QComboBox):
+            return widget.currentData()
+        if isinstance(widget, QCheckBox):
+            return widget.isChecked()
+        if isinstance(widget, (QSpinBox, QDoubleSpinBox)):
+            return widget.value()
+        if isinstance(widget, QLineEdit):
+            return SettingsDialog._clean_executable_text(widget.text())
+        raise TypeError(f"Type de widget non pris en charge : {type(widget).__name__}")
+
+    def _reset_to_defaults(self) -> None:
+        """Réinitialise les 20 champs exposés aux valeurs de ``default_config()``.
+
+        Seuls les widgets et ``_dirty`` changent en mémoire : les clés non
+        exposées de ``self._config`` et le fichier de réglages sur disque ne
+        sont pas touchés (``OK`` valide et enregistre, ``Annuler`` abandonne).
+        """
+        defaults = default_config()
+        for field, widget in self._widgets.items():
+            section, key = field
+            value = defaults[section][key]
+            if isinstance(widget, QComboBox):
+                index = widget.findData(value)
+                widget.setCurrentIndex(index if index >= 0 else 0)
+            elif isinstance(widget, QCheckBox):
+                widget.setChecked(bool(value))
+            elif isinstance(widget, QSpinBox):
+                widget.setValue(int(value))
+            elif isinstance(widget, QDoubleSpinBox):
+                widget.setValue(float(value))
+            elif isinstance(widget, QLineEdit):
+                widget.setText("" if value is None else str(value))
+            else:
+                raise TypeError(f"Type de widget non pris en charge : {type(widget).__name__}")
+            self._dirty.add(field)
+        self._update_metashape_hint(
+            self._widgets[("metashape", "executable_path")].text()
+        )
+        self._error_label.clear()
+        self._error_label.hide()
+        self._update_reset_button_state()
+
+    def _update_reset_button_state(self) -> None:
+        """Grise « Tout réinitialiser » si les 20 champs exposés sont au défaut."""
+        defaults = default_config()
+        for field, widget in self._widgets.items():
+            section, key = field
+            default_value = defaults[section][key]
+            current_value = (
+                self._widget_value(widget)
+                if field in self._dirty
+                else self._config[section].get(key, default_value)
+            )
+            if current_value != default_value:
+                self._reset_all_button.setEnabled(True)
+                return
+        self._reset_all_button.setEnabled(False)
+
     def _on_accept(self) -> None:
         self._error_label.clear()
         self._error_label.hide()
@@ -438,12 +519,13 @@ class SettingsDialog(QDialog):
     def config(self) -> dict[str, Any]:
         """Retourne une nouvelle copie mise à jour de la configuration.
 
-        Seuls les champs réellement modifiés depuis l'ouverture du dialogue
-        remplacent leur valeur initiale ; les autres, y compris les valeurs
-        valides hors bornes des widgets ou spéciales (``max_image_pixels``),
-        restent strictement inchangés. Interprète les saisies clavier en cours
-        des spinboxes avant de lire les champs modifiés et applique ``strip()``
-        aux champs texte (``None`` s'ils sont vides après nettoyage).
+        Seuls les champs marqués modifiés depuis l'ouverture du dialogue (ou
+        marqués par « Tout réinitialiser ») remplacent leur valeur initiale ;
+        les autres, y compris les valeurs valides hors bornes des widgets ou
+        spéciales (``max_image_pixels``), restent strictement inchangés.
+        Interprète les saisies clavier en cours des spinboxes avant de lire les
+        champs modifiés et applique ``strip()`` aux champs texte (``None`` s'ils
+        sont vides après nettoyage).
         """
         for widget in self._widgets.values():
             if isinstance(widget, QAbstractSpinBox):
@@ -452,15 +534,6 @@ class SettingsDialog(QDialog):
         for (section, key), widget in self._widgets.items():
             if (section, key) not in self._dirty:
                 continue
-            if isinstance(widget, QComboBox):
-                value = widget.currentData()
-            elif isinstance(widget, QCheckBox):
-                value = widget.isChecked()
-            elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
-                value = widget.value()
-            elif isinstance(widget, QLineEdit):
-                value = self._clean_executable_text(widget.text())
-            else:
-                raise TypeError(f"Type de widget non pris en charge : {type(widget).__name__}")
+            value = self._widget_value(widget)
             updated.setdefault(section, {})[key] = value
         return updated

@@ -31,6 +31,7 @@ from tests.factories import (
     make_report,
 )
 from tests.gui.main_window_helpers import _install_complete_report
+from tests.gui.results_view_helpers import column_position
 
 
 def test_start_analysis_missing_and_empty_folder_warnings(
@@ -151,8 +152,11 @@ def test_duplicate_resolution_hides_copies_locks_view_and_survives_clear(
 
     # Rejeter manuellement other.jpg puis effacer les rejets : la copie reste rejetée.
     row_other = win.results_panel.model.row_of("other.jpg")
+    reject_column = column_position(win.results_panel.model, "reject")
     win.results_panel.model.setData(
-        win.results_panel.model.index(row_other, 0), Qt.Checked, Qt.CheckStateRole
+        win.results_panel.model.index(row_other, reject_column),
+        Qt.Checked,
+        Qt.CheckStateRole,
     )
     assert win.session.store.status_of("other.jpg") == PhotoStatus.REJECTED
 
@@ -184,16 +188,21 @@ def test_results_panel_signals_unusable_lock_and_group_filter(
     assert win.preparation_panel.prepare_button.isEnabled()
 
     # Bascule sur bad.jpg bloquée (UNUSABLE verrouillé)
+    reject_column = column_position(win.results_panel.model, "reject")
     bad_row = win.results_panel.model.row_of("bad.jpg")
     assert not win.results_panel.model.setData(
-        win.results_panel.model.index(bad_row, 0), Qt.Checked, Qt.CheckStateRole
+        win.results_panel.model.index(bad_row, reject_column),
+        Qt.Checked,
+        Qt.CheckStateRole,
     )
     assert win.session.store.status_of("bad.jpg") == PhotoStatus.UNUSABLE
 
     # Rejet sur ok.jpg met à jour store + status_summary_label
     ok_row = win.results_panel.model.row_of("ok.jpg")
     assert win.results_panel.model.setData(
-        win.results_panel.model.index(ok_row, 0), Qt.Checked, Qt.CheckStateRole
+        win.results_panel.model.index(ok_row, reject_column),
+        Qt.Checked,
+        Qt.CheckStateRole,
     )
     assert win.session.store.status_of("ok.jpg") == PhotoStatus.REJECTED
     assert "Rejetées : 1" in win.status_summary_label.text()
@@ -330,7 +339,10 @@ def test_prepared_states_lock_explorer_read_only_and_update_perimeter(
     assert not hasattr(win.preparation_panel, "outputs_button")
 
     row = win.results_panel.model.row_of("a.jpg")
-    proxy_index = proxy.mapFromSource(win.results_panel.model.index(row, 0))
+    reject_column = column_position(win.results_panel.model, "reject")
+    proxy_index = proxy.mapFromSource(
+        win.results_panel.model.index(row, reject_column)
+    )
     assert proxy_index.isValid()
     assert not (proxy.flags(proxy_index) & Qt.ItemIsUserCheckable)
     assert not proxy.setData(proxy_index, Qt.Checked, Qt.CheckStateRole)

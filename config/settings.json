@@ -28,11 +28,11 @@
     "aperture_warning_from": 16.0,
     "high_iso_warning_from": 1600,
     "burst_interval_seconds": 1.0,
-    "burst_min_length": 6,
+    "burst_min_length": 3,
     "max_image_pixels": 250000000,
     "max_decode_memory_mb": 2048,
     "detect_exact_duplicates": true,
-    "focal_group_rounding_mm": 0.06,
+    "focal_group_rounding_mm": 0.1,
     "slow_shutter_min_s": 0.0333,
     "slow_shutter_factor": 4.0,
     "slow_shutter_min_sample": 10,
@@ -40,13 +40,19 @@
     "regularity_tolerance_ratio": 0.2,
     "regularity_break_factor": 5.0,
     "regularity_significant_coverage": 0.2,
-    "read_check_mode": "full",
-    "max_workers": null
+    "read_check_mode": "auto",
+    "max_workers": null,
+    "io_workers": null
   },
   "exiftool": {
     "batch_size": 300,
     "timeout_seconds": 120.0,
-    "write_timeout_seconds": 60
+    "write_timeout_seconds": 60,
+    "read_transport": "stay_open",
+    "read_workers": null,
+    "write_workers": null,
+    "read_chunk_size": 50,
+    "stay_open_timeout_seconds": 30.0
   },
   "preparation": {
     "move_rejected_to": "_Rejected",

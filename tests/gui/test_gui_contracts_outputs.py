@@ -23,6 +23,7 @@ from PySide6.QtWidgets import QMessageBox
 from core.exceptions import MetashapeNotFoundError
 from gui.exif_panel import ExifPanel
 from gui.worker_runner import WorkerTask
+from gui.workflow_state import PREPARATION_PREPARED, build_workflow_ui_state
 from services import exif_editor, metashape_launcher, report_generator
 from tests.conftest import FakeExifToolClient, ModalDialogController
 from tests.factories import (
@@ -76,23 +77,40 @@ def test_report_export_contracts(
     out_dir = dataset_dir / "_prep" / "reports"
     win.report_panel.output_dir_edit.setText(str(out_dir))
     win.report_panel.inventory_checkbox.setChecked(False)
+    win.report_panel.json_checkbox.setChecked(False)
     captured: list[dict[str, Any]] = []
 
     def _fake_export(
-        rep, statuses, target, cfg, include_inventory=True, preparation_applied=False
+        rep,
+        statuses,
+        target,
+        cfg,
+        include_inventory=True,
+        *,
+        include_json=True,
+        preparation_applied=False,
     ):
         captured.append(
             {
                 "statuses": dict(statuses),
                 "target": Path(target),
                 "inv": include_inventory,
+                "json": include_json,
                 "preparation_applied": preparation_applied,
             }
         )
         return make_export_result(
             html_file=Path(target) / "report_dataset_2026-01-01.html",
-            json_file=Path(target) / "report_dataset_2026-01-01.json",
-            inventory_file=None,
+            json_file=(
+                Path(target) / "report_dataset_2026-01-01.json"
+                if include_json
+                else None
+            ),
+            inventory_file=(
+                Path(target) / "inventaire_dataset_2026-01-01.csv"
+                if include_inventory
+                else None
+            ),
             total_rows=1,
             truncated_rows=1,
         )
@@ -102,6 +120,7 @@ def test_report_export_contracts(
     win.report_panel._export_report()
 
     assert captured[0]["inv"] is False
+    assert captured[0]["json"] is False
     assert captured[0]["target"] == out_dir
     assert captured[0]["preparation_applied"] is False
     assert modal_dialogs.recorded[recorded_before:][0][:2] == (
@@ -111,8 +130,6 @@ def test_report_export_contracts(
     assert modal_dialogs.recorded[-1][:2] == ("QMessageBox.exec", "Rapport exporté")
     assert "Rapport exporté" in win.status_message_label.text()
 
-    from gui.workflow_state import PREPARATION_PREPARED, build_workflow_ui_state
-
     win.report_panel.apply_workflow_state(
         build_workflow_ui_state(
             has_report=True, preparation_status=PREPARATION_PREPARED
@@ -120,6 +137,52 @@ def test_report_export_contracts(
     )
     win.report_panel._export_report()
     assert captured[1]["preparation_applied"] is True
+
+
+def test_report_export_button_tooltip_reflects_preparation_state(
+    make_main_window,
+    dataset_dir: Path,
+) -> None:
+    report = make_report(source_path=dataset_dir, photos=(make_photo("a.jpg"),))
+    win = make_main_window(exiftool_client=FakeExifToolClient())
+    panel = win.report_panel
+
+    assert panel.export_button.toolTip() == (
+        "Aucune analyse disponible : lancez d'abord une analyse."
+    )
+
+    _install_complete_report(win, report)
+    assert panel.export_button.isEnabled()
+    assert panel.export_button.toolTip() == (
+        "Exporter un rapport HTML autonome, détaillé et instantané du dataset "
+        "(état du tri au moment de l'export, sans déplacement des photographies). "
+        "Les coordonnées GPS sont exclues."
+    )
+
+    panel.apply_workflow_state(
+        build_workflow_ui_state(
+            has_report=True, preparation_status=PREPARATION_PREPARED
+        )
+    )
+    assert panel.export_button.isEnabled()
+    assert panel.export_button.toolTip() == (
+        "Exporter un rapport HTML autonome et détaillé du dataset. "
+        "Les coordonnées GPS sont exclues."
+    )
+
+    panel.apply_workflow_state(
+        build_workflow_ui_state(has_report=True, active_task_name="EXIF")
+    )
+    assert not panel.export_button.isEnabled()
+    assert "cours" in panel.export_button.toolTip()
+
+    panel.apply_workflow_state(build_workflow_ui_state(has_report=True))
+    assert panel.export_button.isEnabled()
+    assert panel.export_button.toolTip() == (
+        "Exporter un rapport HTML autonome, détaillé et instantané du dataset "
+        "(état du tri au moment de l'export, sans déplacement des photographies). "
+        "Les coordonnées GPS sont exclues."
+    )
 
 
 def test_report_export_confirmation_refusal_creates_nothing(
@@ -184,6 +247,7 @@ def test_report_export_confirmation_details_and_default_button(
     )
 
     win.report_panel.inventory_checkbox.setChecked(True)
+    win.report_panel.json_checkbox.setChecked(True)
     win.report_panel._export_report()
     first = captured[-1]
     assert first["title"] == "Exporter le rapport"
@@ -203,10 +267,21 @@ def test_report_export_confirmation_details_and_default_button(
     )
 
     win.report_panel.inventory_checkbox.setChecked(False)
+    win.report_panel.json_checkbox.setChecked(False)
     win.report_panel._export_report()
     second = captured[-1]["text"]
+    assert "Export JSON : non inclus (case décochée)" in second
+    assert "report_<dataset>_<horodatage>.json" not in second
     assert "Inventaire CSV : non inclus (case décochée)" in second
     assert "inventaire_<dataset>_<horodatage>.csv" not in second
+
+    win.report_panel.json_checkbox.setChecked(True)
+    win.report_panel._export_report()
+    third = captured[-1]["text"]
+    assert "report_<dataset>_<horodatage>.json" in third
+    assert "Export JSON : non inclus" not in third
+    assert "Inventaire CSV : non inclus (case décochée)" in third
+    assert "inventaire_<dataset>_<horodatage>.csv" not in third
     assert calls == []
     assert not target.exists()
 
@@ -232,11 +307,17 @@ def test_report_export_success_dialog_opens_folder(
         target: Any,
         cfg: Any,
         include_inventory: bool = True,
+        *,
+        include_json: bool = True,
         preparation_applied: bool = False,
     ) -> Any:
         return make_export_result(
             html_file=Path(target) / html_name,
-            json_file=Path(target) / "report_dataset_2026-12-25_12h54m44s.json",
+            json_file=(
+                Path(target) / "report_dataset_2026-12-25_12h54m44s.json"
+                if include_json
+                else None
+            ),
             inventory_file=(
                 Path(target) / "inventaire_dataset_2026-12-25_12h54m44s.csv"
             ),
@@ -269,13 +350,16 @@ def test_report_export_success_dialog_opens_folder(
     win.report_panel._export_report()
     assert boxes[0].windowTitle() == "Rapport exporté"
     assert "inventaire_dataset_2026-12-25_12h54m44s.csv" in boxes[0].text()
+    assert "Un export JSON" not in boxes[0].text()
     assert len(opened) == 1
     assert Path(opened[0].toLocalFile()) == out_dir.resolve()
     assert "Rapport exporté" in win.status_message_label.text()
 
-    # 2. Bouton « OK » : aucune ouverture de dossier
+    # 2. Bouton « OK » : aucune ouverture de dossier (JSON coché)
+    win.report_panel.json_checkbox.setChecked(True)
     clicked_text["value"] = "OK"
     win.report_panel._export_report()
+    assert "report_dataset_2026-12-25_12h54m44s.json" in boxes[1].text()
     assert len(opened) == 1
     assert "Rapport exporté" in win.status_message_label.text()
 

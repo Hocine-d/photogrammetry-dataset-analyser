@@ -168,6 +168,32 @@ class SlowShutterRule(BaseRule):
         return tuple(findings)
 
 
+class FlashFiredRule(BaseRule):
+    """Signale les photos pour lesquelles le flash EXIF s'est déclenché.
+
+    Ignore ``flash_fired is False`` et ``flash_fired is None`` (tag absent
+    ou non interprétable).
+    """
+
+    rule_id = "flash_fired"
+    scope = Scope.PHOTO
+    severity = Severity.INFORMATION
+
+    def evaluate(self, context: RuleContext) -> tuple:
+        findings = []
+        for photo in context.photos:
+            if photo.flash_fired is not True:
+                continue
+            findings.append(
+                self.finding(
+                    message=message_for(self.rule_id),
+                    details={"flash_fired": True},
+                    affected_files=(photo.relative_path,),
+                )
+            )
+        return tuple(findings)
+
+
 class GpsIncompleteRule(BaseRule):
     """Signale les photos dont ``gps_state == GpsState.INCOMPLETE``.
 

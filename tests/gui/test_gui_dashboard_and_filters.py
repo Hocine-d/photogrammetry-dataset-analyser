@@ -736,6 +736,41 @@ class TestFilterBar:
         assert bar.reset_button.isEnabled() is False
         assert all(combo.currentIndex() == 0 for combo in bar._combos)
 
+    def test_camera_choices_merge_case_variants(self, qtbot) -> None:
+        bar = FilterBar()
+        qtbot.addWidget(bar)
+        bar.populate(
+            [
+                make_photo("a.jpg", camera_make="Canon", camera_model="EOS R5"),
+                make_photo("b.jpg", camera_make="CANON", camera_model="EOS R5"),
+                make_photo("c.jpg", camera_make="Nikon", camera_model="Z7"),
+            ]
+        )
+        camera_values = [bar.camera.itemData(i) for i in range(1, bar.camera.count())]
+        assert camera_values == ["Canon EOS R5", "Nikon Z7"]
+
+    def test_flash_fired_rule_appears_under_photo_anomalies(self, qtbot) -> None:
+        bar = FilterBar()
+        qtbot.addWidget(bar)
+        bar.populate(
+            [photo_a()],
+            findings=(
+                make_finding(
+                    "flash_fired",
+                    Severity.INFORMATION,
+                    ("a.jpg",),
+                    message="Flash déclenché lors de la prise de vue.",
+                ),
+            ),
+        )
+        rule_texts = [bar.rule.itemText(i) for i in range(bar.rule.count())]
+        assert "Anomalies de photo" in rule_texts
+        flash_index = next(
+            i for i in range(bar.rule.count()) if bar.rule.itemData(i) == "flash_fired"
+        )
+        assert bar.rule.itemText(flash_index).startswith("Flash déclenché (1)")
+        assert flash_index > rule_texts.index("Anomalies de photo")
+
     def test_search_does_not_enable_reset_and_repopulate_emits_when_choice_disappears(
         self, qtbot
     ) -> None:

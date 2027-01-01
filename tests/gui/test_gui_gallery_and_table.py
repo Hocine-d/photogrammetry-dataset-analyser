@@ -47,7 +47,12 @@ from gui.results_view import (
     _PhotoCardDelegate,
 )
 from tests.factories import make_finding, make_photo, make_report
-from tests.gui.results_view_helpers import broken, photo_a, photo_b
+from tests.gui.results_view_helpers import (
+    broken,
+    column_position,
+    photo_a,
+    photo_b,
+)
 
 
 def _require_thumbnail(gallery: PhotoGalleryView, path: str) -> QPixmap:
@@ -118,7 +123,9 @@ class TestRejectDelegate:
         model.set_report(make_report(photos=(photo_a(), broken())))
         delegate = RejectColumnDelegate()
         option = _make_option(QRect(0, 0, 80, 40))
-        index = model.index(0, 0)
+        reject_column = column_position(model, "reject")
+        file_column = column_position(model, "file")
+        index = model.index(0, reject_column)
 
         # Clic dans la cellule : bascule.
         assert delegate.editorEvent(_mouse_release_event(QPoint(40, 20)), model, option, index) is True
@@ -130,16 +137,55 @@ class TestRejectDelegate:
         assert delegate.editorEvent(_key_press_event(Qt.Key_Return), model, option, index) is True
         assert model.status_code("a.jpg") == PhotoStatus.REJECTED.value
 
-        # Clic hors de la cellule ou colonne != 0 ou UNUSABLE : refusés.
+        # Clic hors de la cellule, autre colonne ou UNUSABLE : refusés.
         assert delegate.editorEvent(_mouse_release_event(QPoint(200, 20)), model, option, index) is False
-        assert delegate.editorEvent(_mouse_release_event(QPoint(40, 20)), model, option, model.index(0, 1)) is False
-        assert delegate.editorEvent(_mouse_release_event(QPoint(40, 20)), model, option, model.index(1, 0)) is False
+        assert delegate.editorEvent(
+            _mouse_release_event(QPoint(40, 20)),
+            model,
+            option,
+            model.index(0, file_column),
+        ) is False
+        assert delegate.editorEvent(
+            _mouse_release_event(QPoint(40, 20)),
+            model,
+            option,
+            model.index(1, reject_column),
+        ) is False
+
+    def test_delegate_follows_permuted_reject_column(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            results_view_mod, "COLUMNS", tuple(reversed(results_view_mod.COLUMNS))
+        )
+        model = PhotoTableModel()
+        model.set_report(make_report(photos=(photo_a(), broken())))
+        reject_column = column_position(model, "reject")
+        file_column = column_position(model, "file")
+        assert reject_column != 0
+        delegate = RejectColumnDelegate()
+        option = _make_option(QRect(0, 0, 80, 40))
+
+        assert delegate.editorEvent(
+            _key_press_event(Qt.Key_Space),
+            model,
+            option,
+            model.index(0, reject_column),
+        ) is True
+        assert model.status_code("a.jpg") == PhotoStatus.REJECTED.value
+        assert delegate.editorEvent(
+            _key_press_event(Qt.Key_Space),
+            model,
+            option,
+            model.index(0, file_column),
+        ) is False
 
     def test_paint_covers_all_states(self, qtbot) -> None:
         model = PhotoTableModel()
         model.set_report(make_report(photos=(photo_a(), photo_b(), broken())))
         model.set_status_code("a.jpg", PhotoStatus.REJECTED.value)
         delegate = RejectColumnDelegate()
+        reject_column = column_position(model, "reject")
         cases = (
             (0, True, False, "#24406e", "#ef4444"),
             (1, False, True, "#1b1f26", "#12141a"),
@@ -151,7 +197,7 @@ class TestRejectDelegate:
             pixmap.fill(QColor("#000000"))
             painter = QPainter(pixmap)
             try:
-                delegate.paint(painter, option, model.index(row, 0))
+                delegate.paint(painter, option, model.index(row, reject_column))
             finally:
                 painter.end()
             image = pixmap.toImage()
@@ -170,7 +216,9 @@ class TestRejectDelegate:
         pixmap.fill(QColor("#000000"))
         painter = QPainter(pixmap)
         try:
-            delegate.paint(painter, option, proxy.index(0, 0))
+            delegate.paint(
+                painter, option, proxy.index(0, column_position(model, "reject"))
+            )
         finally:
             painter.end()
 
@@ -341,6 +389,7 @@ class TestGallery:
         model.set_status_code("b.jpg", PhotoStatus.REJECTED.value)
         proxy = PhotoFilterProxy()
         proxy.setSourceModel(model)
+        reject_column = column_position(model, "reject")
 
         gallery = PhotoGalleryView()
         qtbot.addWidget(gallery)
@@ -365,7 +414,7 @@ class TestGallery:
             pixmap.fill(QColor("#000000"))
             painter = QPainter(pixmap)
             try:
-                delegate.paint(painter, opt, proxy.index(row, 0))
+                delegate.paint(painter, opt, proxy.index(row, reject_column))
             finally:
                 painter.end()
             image = pixmap.toImage()
@@ -380,7 +429,7 @@ class TestGallery:
         pixmap_locked.fill(QColor("#000000"))
         painter = QPainter(pixmap_locked)
         try:
-            delegate.paint(painter, opt_base, proxy.index(1, 0))
+            delegate.paint(painter, opt_base, proxy.index(1, reject_column))
         finally:
             painter.end()
         assert pixmap_locked.toImage().pixelColor(checkbox.topLeft() + QPoint(3, 3)).name() == "#2a2d34"
@@ -389,7 +438,7 @@ class TestGallery:
                 _mouse_release_event(checkbox.center()),
                 proxy,
                 opt_base,
-                proxy.index(0, 0),
+                proxy.index(0, reject_column),
             )
             is False
         )
@@ -397,14 +446,20 @@ class TestGallery:
 
         # Clic hors de la case : ne bascule pas.
         delegate.editorEvent(
-            _mouse_release_event(QPoint(120, 150)), proxy, opt_base, proxy.index(0, 0)
+            _mouse_release_event(QPoint(120, 150)),
+            proxy,
+            opt_base,
+            proxy.index(0, reject_column),
         )
         assert model.status_code("a.jpg") == PhotoStatus.TO_REVIEW.value
 
         # Clic dans la case : rejette.
         assert (
             delegate.editorEvent(
-                _mouse_release_event(checkbox.center()), proxy, opt_base, proxy.index(0, 0)
+                _mouse_release_event(checkbox.center()),
+                proxy,
+                opt_base,
+                proxy.index(0, reject_column),
             )
             is True
         )
@@ -413,7 +468,10 @@ class TestGallery:
         # Clavier Espace : restaure.
         assert (
             delegate.editorEvent(
-                _key_press_event(Qt.Key_Space), proxy, opt_base, proxy.index(0, 0)
+                _key_press_event(Qt.Key_Space),
+                proxy,
+                opt_base,
+                proxy.index(0, reject_column),
             )
             is True
         )
@@ -422,7 +480,10 @@ class TestGallery:
         # UNUSABLE verrouillé.
         assert (
             delegate.editorEvent(
-                _mouse_release_event(checkbox.center()), proxy, opt_base, proxy.index(2, 0)
+                _mouse_release_event(checkbox.center()),
+                proxy,
+                opt_base,
+                proxy.index(2, reject_column),
             )
             is False
         )
@@ -471,8 +532,9 @@ class TestGallery:
         gallery._show_context_menu(QPoint(470, 310))
         assert seen_menus == []
 
-        pos_a = gallery.visualRect(proxy.index(0, 0)).center()
-        pos_broken = gallery.visualRect(proxy.index(1, 0)).center()
+        reject_column = column_position(model, "reject")
+        pos_a = gallery.visualRect(proxy.index(0, reject_column)).center()
+        pos_broken = gallery.visualRect(proxy.index(1, reject_column)).center()
 
         trigger_label[0] = "Rejeter la sélection (1)"
         gallery._show_context_menu(pos_a)
@@ -538,8 +600,9 @@ class TestGallery:
         events: list[list[str]] = []
         gallery.selectionChanged.connect(events.append)
         viewport = gallery.viewport()
-        pos_a = gallery.visualRect(proxy.index(0, 0)).center()
-        pos_b = gallery.visualRect(proxy.index(1, 0)).center()
+        reject_column = column_position(model, "reject")
+        pos_a = gallery.visualRect(proxy.index(0, reject_column)).center()
+        pos_b = gallery.visualRect(proxy.index(1, reject_column)).center()
 
         QTest.mouseClick(viewport, Qt.LeftButton, Qt.NoModifier, pos_a)
         assert gallery.selected_paths() == ["a.jpg"]
@@ -607,10 +670,14 @@ class TestGallery:
         selections: list[list[str]] = []
         gallery.selectionChanged.connect(selections.append)
 
+        reject_column = column_position(model, "reject")
+        file_column = column_position(model, "file")
         positions: dict[str, QPoint] = {}
         for row in range(proxy.rowCount()):
-            path = proxy.index(row, 1).data(Qt.DisplayRole)
-            positions[path] = gallery.visualRect(proxy.index(row, 0)).center()
+            path = proxy.index(row, file_column).data(Qt.DisplayRole)
+            positions[path] = gallery.visualRect(
+                proxy.index(row, reject_column)
+            ).center()
         selection = gallery.selectionModel()
 
         def select_paths(*paths: str) -> None:
@@ -619,7 +686,7 @@ class TestGallery:
                 row = model.row_of(path)
                 assert row is not None
                 selection.select(
-                    proxy.mapFromSource(model.index(row, 0)),
+                    proxy.mapFromSource(model.index(row, reject_column)),
                     QItemSelectionModel.Select,
                 )
 
@@ -671,8 +738,8 @@ class TestGallery:
         proxy.set_rejections_locked(False)
         gallery.doItemsLayout()
         positions = {
-            proxy.index(row, 1).data(Qt.DisplayRole): gallery.visualRect(
-                proxy.index(row, 0)
+            proxy.index(row, file_column).data(Qt.DisplayRole): gallery.visualRect(
+                proxy.index(row, reject_column)
             ).center()
             for row in range(proxy.rowCount())
         }
@@ -734,7 +801,8 @@ class TestGallery:
 
         monkeypatch.setattr(QDesktopServices, "openUrl", fake_open_url)
 
-        pos_a = gallery.visualRect(proxy.index(0, 0)).center()
+        reject_column = column_position(model, "reject")
+        pos_a = gallery.visualRect(proxy.index(0, reject_column)).center()
         gallery._show_context_menu(pos_a)
         assert len(opened) == 1
         assert Path(opened[0].toLocalFile()).resolve() == (dataset_dir / "a.jpg").resolve()
@@ -822,7 +890,8 @@ class TestGallery:
 
         monkeypatch.setattr(QDesktopServices, "openUrl", fake_open_url)
 
-        pos_a = gallery.visualRect(proxy.index(0, 0)).center()
+        reject_column = column_position(model, "reject")
+        pos_a = gallery.visualRect(proxy.index(0, reject_column)).center()
         gallery._show_context_menu(pos_a)
         assert len(opened) == 1
         assert Path(opened[0].toLocalFile()).resolve() == dataset_dir.resolve()
@@ -885,7 +954,8 @@ class TestGallery:
         emitted: list[str] = []
         gallery.showInTableRequested.connect(emitted.append)
 
-        pos_a = gallery.visualRect(proxy.index(0, 0)).center()
+        reject_column = column_position(model, "reject")
+        pos_a = gallery.visualRect(proxy.index(0, reject_column)).center()
         gallery._show_context_menu(pos_a)
         assert emitted == ["a.jpg"]
 
@@ -934,8 +1004,9 @@ class TestGallery:
         emitted: list[str] = []
         gallery.showInTimelineRequested.connect(emitted.append)
 
-        pos_a = gallery.visualRect(proxy.index(0, 0)).center()
-        pos_undated = gallery.visualRect(proxy.index(1, 0)).center()
+        reject_column = column_position(model, "reject")
+        pos_a = gallery.visualRect(proxy.index(0, reject_column)).center()
+        pos_undated = gallery.visualRect(proxy.index(1, reject_column)).center()
         gallery._show_context_menu(pos_a)
         assert emitted == ["a.jpg"]
         assert ("Localiser dans la frise temporelle", True) in seen_menus[-1]
@@ -1000,10 +1071,14 @@ class TestGallery:
         emitted: list[str] = []
         gallery.showInGpsMapRequested.connect(emitted.append)
 
+        reject_column = column_position(model, "reject")
+        file_column = column_position(model, "file")
         positions = {}
         for row in range(proxy.rowCount()):
-            path = proxy.index(row, 1).data(Qt.DisplayRole)
-            positions[path] = gallery.visualRect(proxy.index(row, 0)).center()
+            path = proxy.index(row, file_column).data(Qt.DisplayRole)
+            positions[path] = gallery.visualRect(
+                proxy.index(row, reject_column)
+            ).center()
 
         gallery._show_context_menu(positions["a.jpg"])
         assert emitted == ["a.jpg"]
@@ -1018,6 +1093,65 @@ class TestGallery:
             gallery._show_context_menu(positions[bad_path])
             assert emitted == ["a.jpg"]
             assert ("Localiser dans la carte GPS", False) in seen_menus[-1]
+
+
+    def test_permuted_columns_gallery_and_card_delegate_follow_identities(
+        self, qtbot, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            results_view_mod, "COLUMNS", tuple(reversed(results_view_mod.COLUMNS))
+        )
+        model = PhotoTableModel()
+        model.set_report(
+            make_report(
+                photos=(photo_a(), photo_b()),
+                findings=(make_finding("iso_high", Severity.ATTENTION, ("a.jpg",)),),
+            )
+        )
+        proxy = PhotoFilterProxy()
+        proxy.setSourceModel(model)
+        reject_column = column_position(model, "reject")
+        file_column = column_position(model, "file")
+        assert reject_column != 0
+        assert file_column != 1
+
+        gallery = PhotoGalleryView()
+        qtbot.addWidget(gallery)
+        gallery.setModel(proxy)
+        assert gallery.modelColumn() == reject_column
+        card = proxy.index(0, reject_column)
+        assert PhotoGalleryView._path_of_index(card) == "a.jpg"
+
+        delegate = cast(_PhotoCardDelegate, gallery.itemDelegate())
+        card_rect = QRect(10, 20, 200, 244)
+        option = _make_option(card_rect)
+        checkbox = delegate.checkbox_rect(card_rect)
+        pixmap = QPixmap(220, 280)
+        pixmap.fill(QColor("#000000"))
+        painter = QPainter(pixmap)
+        try:
+            delegate.paint(painter, option, card)
+        finally:
+            painter.end()
+        image = pixmap.toImage()
+        assert image.pixelColor(card_rect.center().x(), card_rect.top() + 12).name() == "#1d2027"
+        assert card.flags() & Qt.ItemIsUserCheckable
+
+        # L'état coché provient bien de la colonne « Rejeter » déplacée.
+        model.set_status_code("a.jpg", PhotoStatus.REJECTED.value)
+        pixmap_checked = QPixmap(220, 280)
+        pixmap_checked.fill(QColor("#000000"))
+        painter = QPainter(pixmap_checked)
+        try:
+            delegate.paint(painter, option, card)
+        finally:
+            painter.end()
+        assert pixmap_checked.toImage().pixelColor(
+            checkbox.topLeft() + QPoint(3, 3)
+        ).name() == "#ef4444"
+
+        gallery.selectionModel().select(card, QItemSelectionModel.ClearAndSelect)
+        assert gallery.selected_paths() == ["a.jpg"]
 
 
 class TestTableView:
@@ -1036,8 +1170,8 @@ class TestTableView:
         table.setModel(proxy)
         table.set_source_path(dataset_dir)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        table.setColumnWidth(0, 60)
-        table.setColumnWidth(1, 190)
+        table.setColumnWidth(column_position(model, "reject"), 60)
+        table.setColumnWidth(column_position(model, "file"), 190)
         table.resize(900, 400)
         table.show()
         qtbot.waitExposed(table)
@@ -1045,9 +1179,10 @@ class TestTableView:
 
     @staticmethod
     def _positions(table, proxy) -> dict[str, QPoint]:
+        file_column = column_position(proxy, "file")
         return {
-            proxy.index(row, 1).data(Qt.DisplayRole): table.visualRect(
-                proxy.index(row, 0)
+            proxy.index(row, file_column).data(Qt.DisplayRole): table.visualRect(
+                proxy.index(row, file_column)
             ).center()
             for row in range(proxy.rowCount())
         }
@@ -1156,7 +1291,7 @@ class TestTableView:
         assert shown_gps == ["a.jpg"]
 
         # Photo non exploitable : action verrouillée + navigation, même depuis
-        # la colonne 0 (case à cocher) du tableau.
+        # la colonne « Rejeter » (case à cocher) du tableau.
         trigger_label[0] = None
         table._show_context_menu(positions["broken.jpg"])
         assert table.selected_paths() == ["broken.jpg"]
@@ -1191,14 +1326,16 @@ class TestTableView:
         table.selectionChanged.connect(selections.append)
         selection = table.selectionModel()
 
+        file_column = column_position(model, "file")
+
         def select_paths(*paths: str) -> None:
             selection.clearSelection()
             for path in paths:
                 row = model.row_of(path)
                 assert row is not None
-                proxy_index = proxy.mapFromSource(model.index(row, 0))
+                proxy_index = proxy.mapFromSource(model.index(row, file_column))
                 selection.select(
-                    proxy_index.sibling(proxy_index.row(), 1),
+                    proxy_index,
                     QItemSelectionModel.Select | QItemSelectionModel.Rows,
                 )
 

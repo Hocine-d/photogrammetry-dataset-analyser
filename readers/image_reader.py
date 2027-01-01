@@ -377,8 +377,10 @@ def _read_once(
                         (max(1, size[0] // _DRAFT_SCALE), max(1, size[1] // _DRAFT_SCALE)),
                     )
                 if budget is not None:
-                    # Estimation volontairement prudente : basée sur la taille réelle.
-                    estimate = budget.estimate_bytes(size[0], size[1])
+                    # Estimation prudente sur la taille réellement décodée : après
+                    # draft(), image.size est l'échelle négociée avec libjpeg.
+                    decode_size = image.size
+                    estimate = budget.estimate_bytes(decode_size[0], decode_size[1])
                     alone = budget.acquire(estimate)
                     try:
                         image.load()

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -98,6 +99,13 @@ class PreparationPanel(QGroupBox):
     _PREP_BUTTON_PRECHECK = "Précontrôle en cours…"
     _PREP_BUTTON_RUNNING = "Préparation en cours…"
     _PREP_BUTTON_RESUME = "Reprendre la préparation…"
+    _START_INDEX_MIN = 0
+    _START_INDEX_MAX = 999_999
+    _START_INDEX_DEFAULT = 1
+    _START_INDEX_TOOLTIP = "Numéro attribué à la première photographie renommée."
+    _START_INDEX_KEEP_NAMES_TOOLTIP = (
+        "Sans renommage (noms conservés) : la numérotation n'est pas utilisée."
+    )
     _PREVIEW_RENAME_LIMIT = 3
     _PREVIEW_BLOCKED_LIMIT = 10
     _ANOMALY_DISPLAY_LIMIT = 20
@@ -150,7 +158,13 @@ class PreparationPanel(QGroupBox):
 
         layout = QGridLayout(self)
         layout.setColumnStretch(1, 1)
+        # Interlignes resserrés de 2 px (6 -> 4 px) : les écarts entre les trois
+        # lignes de texte de la colonne de gauche passent de 31 à 29 px, égaux.
+        layout.setVerticalSpacing(4)
         self.dataset_name_edit = QLineEdit()
+        # Même hauteur que start_index_spin (34 px : 1 px retiré en haut et en
+        # bas par rapport à 36 px), centré dans la ligne de 40 px du bouton.
+        self.dataset_name_edit.setFixedHeight(34)
         self.rename_label = QLabel("Renommer les photographies en :")
         self.rename_label.setTextFormat(Qt.PlainText)
         self.rename_label.setToolTip(
@@ -163,6 +177,36 @@ class PreparationPanel(QGroupBox):
         enlarge_primary(self.prepare_button)
         self.prepare_button.clicked.connect(self._start_preparation)
         layout.addWidget(self.prepare_button, 0, 2)
+        # Ligne dédiée au numéro de départ : ne doit pas élargir la largeur
+        # minimale de la ligne du nom (pas de défilement horizontal de l'espace).
+        self.start_index_label = QLabel("Numérotation de départ :")
+        self.start_index_label.setTextFormat(Qt.PlainText)
+        self.start_index_label.setToolTip(self._START_INDEX_TOOLTIP)
+        self.start_index_spin = QSpinBox()
+        self.start_index_spin.setObjectName("startIndexSpin")
+        self.start_index_spin.setRange(self._START_INDEX_MIN, self._START_INDEX_MAX)
+        self.start_index_spin.setValue(self._START_INDEX_DEFAULT)
+        # Hauteur fixe commune avec dataset_name_edit (34 px), centrée dans
+        # la ligne de 36 px : 1 px de marge en haut et en bas.
+        self.start_index_spin.setFixedHeight(34)
+        # Zone de saisie simple : flèches d'incrémentation masquées par le style.
+        # Ne pas utiliser ButtonSymbols.NoButtons : combiné à la feuille de style
+        # applicative (padding sur QSpinBox), Qt réduit le QLineEdit interne à 1 px
+        # et la valeur saisie devient invisible.
+        self.start_index_spin.setStyleSheet(
+            "QSpinBox#startIndexSpin::up-button,"
+            " QSpinBox#startIndexSpin::down-button {"
+            " width: 0px; height: 0px; border: none; }"
+        )
+        self.start_index_spin.setAlignment(Qt.AlignCenter)
+        self.start_index_spin.setToolTip(self._START_INDEX_TOOLTIP)
+        # Ligne 1 maintenue à 36 px : le champ numérotation (34 px) y est centré
+        # avec 1 px en haut et en bas, et les trois lignes de texte de la colonne
+        # de gauche gardent leur pas vertical égal (42 px d'origine à origine,
+        # soit 29 px entre les bandes d'encre).
+        layout.setRowMinimumHeight(1, 36)
+        layout.addWidget(self.start_index_label, 1, 0)
+        layout.addWidget(self.start_index_spin, 1, 1, Qt.AlignLeft)
         # L'aperçu dynamique est la continuation directe de la phrase d'aide
         # dans le même texte (l'ancien exemple statique a été supprimé) ; en
         # mode conservation des noms, seule la phrase d'aide est affichée.
@@ -172,13 +216,21 @@ class PreparationPanel(QGroupBox):
         self.prep_help_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.prep_help_label.setStyleSheet(
             "QLabel#prepHelp { color: #9aa3b2; background: transparent;"
-            " border: none; padding: 2px 0 0 0; }"
+            " border: none; }"
         )
-        layout.addWidget(self.prep_help_label, 1, 0, 1, 2)
+        # Espacement haut par marges de contenu : 12 px + décalage interne 4 px
+        # du RichText = origine de ligne à 16 px du haut, comme les libellés
+        # centrés dans leur ligne de 40 px. Pas de ``padding`` QSS sur un QLabel
+        # RichText (il décale le texte d'environ 3 px vers la droite).
+        self.prep_help_label.setContentsMargins(0, 12, 0, 0)
+        # Toute la largeur du panneau (colonnes 0 à 2) : le texte se poursuit
+        # sous la colonne du bouton et de la case, y compris en fenêtre étroite.
+        layout.addWidget(self.prep_help_label, 2, 0, 1, 3)
         self.keep_names_checkbox = QCheckBox("Garder les noms des photographies inchangés")
         set_neutral_checkbox_style(self.keep_names_checkbox, "keepNamesCheckbox")
         self.keep_names_checkbox.toggled.connect(self._on_keep_names_toggled)
-        layout.addWidget(self.keep_names_checkbox, 1, 2, Qt.AlignTop)
+        # Case sur la ligne du numéro de départ, colonne de droite inchangée.
+        layout.addWidget(self.keep_names_checkbox, 1, 2, Qt.AlignVCenter)
 
         # Progression locale à hauteur fixe (32 px) : précontrôle et exécution.
         self.prep_progress_row = QWidget(self)
@@ -210,7 +262,7 @@ class PreparationPanel(QGroupBox):
         ):
             widget.hide()
         self.prep_progress_row.hide()
-        layout.addWidget(self.prep_progress_row, 2, 0, 1, 3)
+        layout.addWidget(self.prep_progress_row, 3, 0, 1, 3)
 
         self.prep_summary_label = ClickableWrappingLabel("")
         self.prep_summary_label.setTextFormat(Qt.PlainText)
@@ -245,7 +297,7 @@ class PreparationPanel(QGroupBox):
             self.prep_summary_scroll.set_content_height
         )
         self.prep_summary_scroll.hide()
-        layout.addWidget(self.prep_summary_scroll, 3, 0, 1, 3)
+        layout.addWidget(self.prep_summary_scroll, 4, 0, 1, 3)
 
         # Traçabilité directe et suite du parcours après préparation.
         self.after_prep_row = QWidget(self)
@@ -264,7 +316,7 @@ class PreparationPanel(QGroupBox):
         after_prep_layout.addWidget(self.prep_mapping_label)
         after_prep_layout.addStretch(1)
         self.after_prep_row.hide()
-        layout.addWidget(self.after_prep_row, 4, 0, 1, 3)
+        layout.addWidget(self.after_prep_row, 5, 0, 1, 3)
 
         self.rename_info_label = QLabel()
         self.rename_info_label.setTextFormat(Qt.PlainText)
@@ -275,8 +327,9 @@ class PreparationPanel(QGroupBox):
             " border-radius: 8px; padding: 8px 10px; color: #bfdbfe; }"
         )
         self.rename_info_label.hide()
-        layout.addWidget(self.rename_info_label, 5, 0, 1, 3)
+        layout.addWidget(self.rename_info_label, 6, 0, 1, 3)
         self.dataset_name_edit.textChanged.connect(self._on_name_changed)
+        self.start_index_spin.valueChanged.connect(self._on_start_index_changed)
         self.progress_started.connect(self._on_local_progress_started)
         self.progress_updated.connect(self._on_local_progress_updated)
         self.progress_finished.connect(self._on_local_progress_finished)
@@ -292,6 +345,9 @@ class PreparationPanel(QGroupBox):
 
     def set_dataset_name(self, name: str) -> None:
         self.dataset_name_edit.setText(name)
+
+    def start_index(self) -> int:
+        return int(self.start_index_spin.value())
 
     def _set_help_display(
         self, preview_text: str = "", color: str = "#9aa3b2"
@@ -355,20 +411,25 @@ class PreparationPanel(QGroupBox):
         except (TypeError, ValueError):
             min_digits = 2
         count = len(kept)
-        width = max(min_digits, len(str(count)))
+        start = self.start_index()
+        last_index = start + count - 1
+        width = dataset_preparer.rename_numbering_width(min_digits, count, start)
         first_ext = Path(kept[0].relative_path).suffix
         last_ext = Path(kept[-1].relative_path).suffix
-        first_name = f"{cleaned}_{1:0{width}d}{first_ext}"
+        first_name = f"{cleaned}_{start:0{width}d}{first_ext}"
         if count == 1:
             preview = f"Aperçu : {first_name}"
         else:
-            last_name = f"{cleaned}_{count:0{width}d}{last_ext}"
+            last_name = f"{cleaned}_{last_index:0{width}d}{last_ext}"
             preview = f"Aperçu : {first_name} … {last_name}"
         self._set_help_display(preview, "#9aa3b2")
 
     def _on_name_changed(self, _text: str) -> None:
         self._update_name_preview()
         self.refresh_enabled()
+
+    def _on_start_index_changed(self, _value: int) -> None:
+        self._update_name_preview()
 
     def _on_local_progress_started(self, stage: str) -> None:
         self._local_progress_active = True
@@ -416,9 +477,11 @@ class PreparationPanel(QGroupBox):
     def _set_inputs_locked(self, locked: bool) -> None:
         self._inputs_locked = bool(locked)
         self.keep_names_checkbox.setEnabled(not self._inputs_locked)
-        self.dataset_name_edit.setEnabled(
+        rename_enabled = (
             not self._inputs_locked and not self.keep_names_checkbox.isChecked()
         )
+        self.dataset_name_edit.setEnabled(rename_enabled)
+        self.start_index_spin.setEnabled(rename_enabled)
         tooltip = (
             "Une opération est en cours : les paramètres de renommage sont verrouillés."
             if self._inputs_locked
@@ -426,6 +489,13 @@ class PreparationPanel(QGroupBox):
         )
         self.dataset_name_edit.setToolTip(tooltip)
         self.keep_names_checkbox.setToolTip(tooltip)
+        if self._inputs_locked:
+            spin_tooltip = tooltip + "\n" + self._START_INDEX_TOOLTIP
+        elif self.keep_names_checkbox.isChecked():
+            spin_tooltip = self._START_INDEX_KEEP_NAMES_TOOLTIP
+        else:
+            spin_tooltip = self._START_INDEX_TOOLTIP
+        self.start_index_spin.setToolTip(spin_tooltip)
 
     def _refresh_prepare_button_text(self, busy_task: WorkerTask | None = None) -> None:
         task = busy_task if busy_task is not None else self._coordinator.active_task
@@ -507,6 +577,7 @@ class PreparationPanel(QGroupBox):
         self._set_inputs_locked(False)
         self.keep_names_checkbox.setChecked(False)
         self.dataset_name_edit.clear()
+        self.start_index_spin.setValue(self._START_INDEX_DEFAULT)
         self.prep_summary_label.setText("")
         self.prep_summary_label.setToolTip("")
         self.prep_summary_scroll.hide()
@@ -708,6 +779,7 @@ class PreparationPanel(QGroupBox):
         plan,
         *,
         keep_names: bool,
+        start_index: int,
         moves: int,
         kept_count: int,
         duplicate_moves: int,
@@ -724,6 +796,11 @@ class PreparationPanel(QGroupBox):
         else:
             lines.append("Nom : " + str(plan.dataset_name))
             lines.append("Renommages : " + str(kept_count) + " photographie(s)")
+            if kept_count > 0:
+                lines.append(
+                    f"Numérotation : de {start_index} à "
+                    f"{start_index + kept_count - 1}"
+                )
         lines.append("Déplacements vers _Rejected/ : " + str(moves) + " fichier(s)")
         if duplicate_moves:
             lines.append("  dont doublons : " + str(duplicate_moves) + " fichier(s)")
@@ -774,6 +851,7 @@ class PreparationPanel(QGroupBox):
         self._archive_partial_details = None
         dataset_name = self.dataset_name_edit.text().strip()
         keep_names = self.keep_names_checkbox.isChecked()
+        start_index = self.start_index()
         store = cast(DecisionStore, self._session.store)
         try:
             if resume:
@@ -786,7 +864,12 @@ class PreparationPanel(QGroupBox):
                     for path, status in store.snapshot().items()
                 }
                 decisions = DecisionSnapshot(preview_statuses)
-                plan = preparer.build_plan(dataset_name, decisions, keep_names=keep_names)
+                plan = preparer.build_plan(
+                    dataset_name,
+                    decisions,
+                    keep_names=keep_names,
+                    start_index=start_index,
+                )
                 store.materialize_implicit_kept()
                 decisions = store.snapshot()
                 name = plan.dataset_name
@@ -802,6 +885,7 @@ class PreparationPanel(QGroupBox):
                 preview = self._preview_text(
                     plan,
                     keep_names=keep_names,
+                    start_index=start_index,
                     moves=moves,
                     kept_count=kept_count,
                     duplicate_moves=duplicate_moves,
@@ -813,6 +897,7 @@ class PreparationPanel(QGroupBox):
             worker = PreparationWorker(
                 preparer, plan=plan, resume=resume, archive=archive,
                 dataset_name=name, decisions=decisions, keep_names=keep_names,
+                start_index=start_index,
             )
         except RenamingConflictError as exc:
             LOGGER.warning("Préparation refusée : %s", exc)

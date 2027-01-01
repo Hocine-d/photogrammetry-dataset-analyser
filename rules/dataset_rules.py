@@ -126,7 +126,7 @@ class ExifCoverageRule(BaseRule):
     _OPTIONAL_FIELDS = (
         "lens_model", "focal_length_mm", "focal_length_35mm", "aperture_f",
         "iso", "exposure_time_s", "datetime_original", "white_balance",
-        "orientation_tag",
+        "flash_fired", "orientation_tag",
     )
 
     @staticmethod

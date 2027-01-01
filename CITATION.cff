@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "Si vous utilisez ce logiciel dans vos travaux ou publications, citez-le selon les métadonnées ci-dessous."
+type: software
+title: "Photogrammetry Dataset Analyser"
+abstract: "Contrôle préalable des jeux de photographies destinés à la photogrammétrie : analyse des données EXIF/GPS, tri en 5 vues (Tableau, Galerie, Frise temporelle, Carte GPS, Profil), préparation transactionnelle du dataset avec renommage incrémental, rapports exportables (HTML/JSON/CSV), intégration Metashape et édition EXIF/GPS."
+authors:
+  - family-names: "Dahmani"
+    given-names: "Hocine"
+version: "0.10.0"
+date-released: "2026-12-31"
+license: "Apache-2.0"
+keywords:
+  - "photogrammétrie"
+  - "photogrammetry"
+  - "metashape"
+  - "exiftool"
+  - "quality-control"
+  - "pyside6"
+repository-code: "https://github.com/Hocine-d/photogrammetry-dataset-analyser"
+url: "https://github.com/Hocine-d/photogrammetry-dataset-analyser"
+issues: "https://github.com/Hocine-d/photogrammetry-dataset-analyser/issues"

@@ -1,7 +1,7 @@
-"""Tests de sérialisation JSON v2 des rapports (``core/report_serialization.py``).
+"""Tests de sérialisation JSON v1 des rapports (``core/report_serialization.py``).
 
 Couvre :
-- schéma racine v2, exclusion de ``default_dataset_name``, ``export_options``,
+- schéma racine v1, exclusion de ``default_dataset_name``, ``export_options``,
   compteurs ``summary`` et compatibilité ``json.dumps(..., allow_nan=False)`` ;
 - confidentialité GPS par défaut (``include_gps=False`` -> ``"gps": null`` mais
   ``"gps_state"`` conservé ; coordonnées exposées uniquement si ``include_gps=True``) ;
@@ -21,6 +21,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from core.models import GpsState, Orientation, ReadResult, Scope, Severity
+from core.read_mode import ReadCheckDecision
 from core.report_serialization import (
     REPORT_SCHEMA_VERSION,
     default_statuses,
@@ -31,7 +32,7 @@ from core.report_serialization import (
 from tests.factories import make_finding, make_gps, make_photo, make_report
 
 
-def test_report_to_json_schema_v2_and_strict_json_serializable() -> None:
+def test_report_to_json_schema_v1_and_strict_json_serializable() -> None:
     p1 = make_photo(
         "a.jpg",
         size_bytes=1234,
@@ -47,6 +48,7 @@ def test_report_to_json_schema_v2_and_strict_json_serializable() -> None:
         subsec="25",
         orientation_tag=1,
         white_balance="Auto",
+        flash_fired=True,
         integrity_fingerprint="fp-a",
         quick_hash="qh-a",
         sha256_full="sha-a",
@@ -92,13 +94,14 @@ def test_report_to_json_schema_v2_and_strict_json_serializable() -> None:
 
     payload = report_to_json(report)
 
-    assert payload["schema_version"] == REPORT_SCHEMA_VERSION == 2
+    assert payload["schema_version"] == REPORT_SCHEMA_VERSION == 1
     assert "default_dataset_name" not in payload
     assert set(payload.keys()) == {
         "schema_version",
         "generated_at",
         "app_version",
         "analysis_config",
+        "read_check",
         "export_options",
         "source_path",
         "is_partial",
@@ -107,6 +110,7 @@ def test_report_to_json_schema_v2_and_strict_json_serializable() -> None:
         "photos",
         "ignored_files",
     }
+    assert payload["read_check"] is None
     assert payload["export_options"] == {
         "include_gps": False,
         "include_inventory_csv": True,
@@ -139,16 +143,37 @@ def test_report_to_json_schema_v2_and_strict_json_serializable() -> None:
     assert first_photo["subsec"] == "25"
     assert first_photo["orientation_tag"] == 1
     assert first_photo["white_balance"] == "Auto"
+    assert first_photo["flash_fired"] is True
     assert first_photo["exif_warnings"] == ["minor tag"]
     assert first_photo["integrity_fingerprint"] == "fp-a"
     assert first_photo["quick_hash"] == "qh-a"
     assert first_photo["sha256_full"] == "sha-a"
     assert first_photo["status"] == "to_review"
     assert first_photo["findings"] == ["exif_warning", "multi_camera"]
+    assert payload["photos"][1]["flash_fired"] is None
 
     # Doit se sérialiser strictement sans NaN/Infinity ni objets non natifs
     raw_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
     assert "nom_interne_non_exporte" not in raw_json
+
+
+def test_flash_fired_serializes_true_false_and_none() -> None:
+    photos = (
+        make_photo("fired.jpg", flash_fired=True),
+        make_photo("not_fired.jpg", flash_fired=False),
+        make_photo("unknown.jpg", flash_fired=None),
+    )
+    payload = report_to_json(make_report(photos=photos))
+    values = {p["relative_path"]: p["flash_fired"] for p in payload["photos"]}
+    assert values == {
+        "fired.jpg": True,
+        "not_fired.jpg": False,
+        "unknown.jpg": None,
+    }
+    raw_json = json.dumps(payload, allow_nan=False)
+    assert '"flash_fired": true' in raw_json
+    assert '"flash_fired": false' in raw_json
+    assert '"flash_fired": null' in raw_json
 
 
 def test_gps_excluded_by_default_and_included_only_when_explicitly_requested() -> None:
@@ -287,3 +312,44 @@ def test_partial_report_serialization() -> None:
         "problematique": 0,
     }
     assert payload["photos"][0]["orientation"] == Orientation.LANDSCAPE.value
+
+
+def test_read_check_decision_is_serialized_with_seven_exact_keys() -> None:
+    decision = ReadCheckDecision(
+        configured="auto",
+        effective="header",
+        reason="auto_cost_above_budget",
+        pixel_file_count=350,
+        unknown_dimensions_count=4,
+        estimated_full_seconds=35.012345,
+        budget_seconds=30.0,
+    )
+    report = make_report(photos=(make_photo("a.jpg"),), read_check=decision)
+
+    for include_gps in (False, True):
+        payload = report_to_json(report, include_gps=include_gps)
+        assert payload["schema_version"] == REPORT_SCHEMA_VERSION == 1
+        assert payload["analysis_config"]["analysis"]["read_check_mode"] == "auto"
+        assert payload["read_check"] == {
+            "configured": "auto",
+            "effective": "header",
+            "reason": "auto_cost_above_budget",
+            "pixel_file_count": 350,
+            "unknown_dimensions_count": 4,
+            "estimated_full_seconds": 35.012,
+            "budget_seconds": 30.0,
+        }
+        assert set(payload["read_check"]) == {
+            "configured",
+            "effective",
+            "reason",
+            "pixel_file_count",
+            "unknown_dimensions_count",
+            "estimated_full_seconds",
+            "budget_seconds",
+        }
+        serialized = json.dumps(payload, allow_nan=False)
+        assert json.loads(serialized)["read_check"]["budget_seconds"] == 30.0
+        text = json.dumps(payload["read_check"])
+        assert "a.jpg" not in text
+        assert "latitude" not in text and "longitude" not in text

@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parent.parent
 NON_GUI_LAYERS = ("config", "core", "readers", "rules", "services")
 QT_FREE_GUI_MODULES = (
     "gui/gps_projection.py", "gui/photo_detail.py", "gui/preparation_errors.py",
-    "gui/session.py", "gui/source_artifacts.py", "gui/time_range.py",
-    "gui/workflow_state.py",
+    "gui/report_precompute.py", "gui/session.py", "gui/source_artifacts.py",
+    "gui/time_range.py", "gui/workflow_state.py",
 )
 SELF_CONTAINED_GUI_MODULES = (
     "gui/session.py", "gui/source_artifacts.py", "gui/workflow_state.py",

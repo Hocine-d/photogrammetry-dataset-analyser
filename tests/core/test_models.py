@@ -43,6 +43,7 @@ from core.models import (
     TemporalCohort,
     camera_display_label,
     has_usable_metashape_operations,
+    is_naive_datetime,
     is_operation_usable_for_metashape,
 )
 from tests.factories import (
@@ -409,6 +410,12 @@ def test_temporal_cohort_validation_rejects_bad_base_and_mixed_awareness() -> No
             base="offset-aware",
             entries=(make_dated("a.jpg", aware_dt), make_dated("b.jpg", ambiguous_dt)),
         )
+
+
+def test_is_naive_datetime_public_predicate_handles_null_offset_tz() -> None:
+    assert is_naive_datetime(datetime(2026, 1, 1, 10, 0, 0)) is True
+    assert is_naive_datetime(datetime(2026, 1, 1, 10, 0, 0, tzinfo=UTC)) is False
+    assert is_naive_datetime(datetime(2026, 1, 1, 10, 0, 0, tzinfo=_NullOffsetTz())) is True
 
 
 # ---------------------------------------------------------------------------

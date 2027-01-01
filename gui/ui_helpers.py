@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QSize, Qt, Signal
+from PySide6.QtCore import QModelIndex, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -13,11 +14,36 @@ from PySide6.QtWidgets import (
     QLayout,
     QPushButton,
     QStyle,
+    QStyledItemDelegate,
     QStyleOptionComboBox,
+    QStyleOptionViewItem,
     QStylePainter,
+    QWidget,
 )
 
+from gui import ACCENT, TEXT
+
 _CHECK_ICON_PATH = Path(__file__).resolve().parents[1] / "resources" / "check.svg"
+
+# Listes déroulantes compactes (Carte GPS, Frise) : le champ fermé et la popup
+# partagent la largeur du libellé le plus long plus ``_COMBO_POPUP_MARGIN``
+# (plafonnée à ``_COMBO_POPUP_MAX_WIDTH``).
+_COMBO_POPUP_MARGIN = 24
+_COMBO_POPUP_MAX_WIDTH = 420
+_POPUP_TEXT_PADDING_H = 6
+_POPUP_ROW_PADDING_V = 8
+_POPUP_SELECTED_BG = QColor(ACCENT)
+_POPUP_HOVER_BG = QColor("#262b35")
+_POPUP_SELECTED_TEXT = QColor("#ffffff")
+_POPUP_TEXT = QColor(TEXT)
+# Feuille de style locale du champ fermé : même retrait gauche que le texte de
+# la popup (6 px + bordure 1 px) et aucune place réservée à la flèche (la
+# feuille de style globale n'en dessine pas), pour que le champ ait la même
+# largeur que la popup.
+_COMPACT_COMBO_QSS = (
+    "QComboBox { padding: 6px 0px 6px 6px; }"
+    "QComboBox::drop-down { width: 0px; }"
+)
 
 
 class IdleTextComboBox(QComboBox):
@@ -63,6 +89,102 @@ class IdleTextComboBox(QComboBox):
         option.currentText = self.painted_text()
         painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, option)
         painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
+
+
+class _CompactPopupItemDelegate(QStyledItemDelegate):
+    """Peint chaque ligne de popup avec le même retrait de texte.
+
+    Le style natif décale légèrement le texte de la ligne sélectionnée par
+    rapport aux autres lignes ; le fond et le texte sont donc peints ici avec
+    des marges identiques pour toutes les lignes (survol et sélection gardent
+    leurs couleurs de la feuille de style).
+    """
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        painter.save()
+        if selected:
+            painter.fillRect(opt.rect, _POPUP_SELECTED_BG)
+        elif hovered:
+            painter.fillRect(opt.rect, _POPUP_HOVER_BG)
+        text_rect = opt.rect.adjusted(
+            _POPUP_TEXT_PADDING_H, 0, -_POPUP_TEXT_PADDING_H, 0
+        )
+        text = opt.fontMetrics.elidedText(
+            opt.text, Qt.ElideRight, max(0, text_rect.width())
+        )
+        painter.setFont(opt.font)
+        painter.setPen(_POPUP_SELECTED_TEXT if selected else _POPUP_TEXT)
+        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+        painter.restore()
+
+    def sizeHint(
+        self, option: QStyleOptionViewItem, index: QModelIndex
+    ) -> QSize:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        width = (
+            opt.fontMetrics.horizontalAdvance(opt.text) + 2 * _POPUP_TEXT_PADDING_H
+        )
+        height = opt.fontMetrics.height() + _POPUP_ROW_PADDING_V
+        return QSize(width, height)
+
+
+class _CompactPopupComboBox(QComboBox):
+    """Liste déroulante compacte : le champ fermé et la popup ont la même largeur.
+
+    Qt dimensionne la popup sur la largeur du champ fermé, qui inclut la place
+    de la flèche et les marges : les libellés laissent alors un vide à droite.
+    Ici, le champ fermé (``sizeHint()``/``minimumSizeHint()``) et la popup
+    partagent la largeur du libellé le plus long plus ``_COMBO_POPUP_MARGIN``
+    (plafonnée à ``_COMBO_POPUP_MAX_WIDTH``) ; le texte du champ est aligné à
+    gauche sur celui des items et les libellés trop longs sont élidés par la
+    vue. Les lignes sont peintes par ``_CompactPopupItemDelegate`` pour que la
+    ligne sélectionnée ait le même retrait de texte que les autres.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setStyleSheet(_COMPACT_COMBO_QSS)
+        self._popup_delegate = _CompactPopupItemDelegate(self)
+        self.view().setItemDelegate(self._popup_delegate)
+
+    def _content_width(self) -> int:
+        self.ensurePolished()
+        metrics = QFontMetrics(self.font())
+        widest = max(
+            (metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())),
+            default=0,
+        )
+        if not widest:
+            return 0
+        return min(widest + _COMBO_POPUP_MARGIN, _COMBO_POPUP_MAX_WIDTH)
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        width = self._content_width()
+        return QSize(width, hint.height()) if width else hint
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        width = self._content_width()
+        return QSize(width, hint.height()) if width else hint
+
+    def showPopup(self) -> None:
+        view = self.view()
+        view.setItemDelegate(self._popup_delegate)
+        width = self._content_width()
+        if width:
+            view.window().setFixedWidth(width)
+        super().showPopup()
 
 
 class ClickableLabel(QLabel):

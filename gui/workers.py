@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from core.analysis_engine import AnalysisCallbacks, AnalysisEngine
 from core.immutable import deep_freeze
-from core.models import PreparationSummary
+from core.models import DatasetReport, PreparationSummary
 from services import exif_editor, metashape_launcher
 from services.dataset_preparer import DatasetPreparer, PreparationCallbacks
 from services.exif_editor import ExifEditCallbacks
@@ -170,6 +170,13 @@ class AnalysisWorker(_Cancellable):
         except Exception as exc:  # noqa: BLE001
             self._emit_failure("L'analyse a échoué", exc)
             return
+        if isinstance(report, DatasetReport):
+            try:
+                from gui.report_precompute import compute_precompute
+
+                compute_precompute(report)
+            except Exception as exc:  # noqa: BLE001 — meilleur effort, repli UI
+                LOGGER.warning("Pré-calcul du rapport ignoré (repli UI) : %s", exc)
         if report.is_partial:
             self.cancelled.emit()
         self.finished.emit(report)
@@ -197,6 +204,7 @@ class PreparationWorker(_Cancellable):
         dataset_name: str = "",
         decisions: Any = None,
         keep_names: bool = False,
+        start_index: int = 1,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -216,6 +224,7 @@ class PreparationWorker(_Cancellable):
         self._dataset_name = dataset_name
         self._decisions = decisions
         self._keep_names = keep_names
+        self._start_index = start_index
 
     @staticmethod
     def _is_real_preparer(preparer: Any) -> bool:
@@ -275,7 +284,10 @@ class PreparationWorker(_Cancellable):
                     plan = self._plan
                     if plan is None and self._decisions is not None:
                         plan = self._preparer.build_plan(
-                            self._dataset_name, self._decisions, keep_names=self._keep_names
+                            self._dataset_name,
+                            self._decisions,
+                            keep_names=self._keep_names,
+                            start_index=self._start_index,
                         )
                     if real_preparer and plan is None:
                         raise ValueError(

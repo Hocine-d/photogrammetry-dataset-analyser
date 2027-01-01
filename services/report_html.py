@@ -66,6 +66,7 @@ from core.models import (
     ReadResult,
     Scope,
     Severity,
+    is_naive_datetime,
 )
 from core.time_range import format_time_range, split_time_sessions
 from rules.catalog import (
@@ -409,7 +410,7 @@ def _fmt_datetime(value: datetime | None) -> str:
     if value is None:
         return ""
     base = value.strftime("%Y-%m-%d %H:%M:%S")
-    if value.tzinfo is None:
+    if is_naive_datetime(value):
         return base
     offset = value.utcoffset()
     if offset is None:
@@ -424,7 +425,7 @@ def _datetime_sort_value(value: datetime | None) -> str:
     """Timestamp numérique en secondes (UTC si offset-aware, mural sinon) ; vide si ``None``."""
     if value is None:
         return ""
-    if value.tzinfo is None or value.utcoffset() is None:
+    if is_naive_datetime(value):
         utc_equiv = value.replace(tzinfo=UTC)
     else:
         utc_equiv = value.astimezone(UTC)
@@ -1670,7 +1671,7 @@ _COLUMNS_LEAD: tuple[tuple[str, str], ...] = (
 _COLUMNS: tuple[tuple[str, str], ...] = (
     ("Date et heure", "num"), ("Format", "text"), ("Dimensions", "num"),
     ("Orientation", "text"), ("Appareil", "text"), ("Focale", "num"), ("Ouv.", "num"), ("ISO", "num"),
-    ("Vitesse", "num"), ("GPS", "text"),
+    ("Vitesse", "num"), ("Flash", "text"), ("GPS", "text"),
 )
 _COLUMNS_TAIL: tuple[tuple[str, str], ...] = (("Lecture", "text"),)
 
@@ -1789,6 +1790,9 @@ def _row_html(row: PhotoRow, include_gps: bool) -> str:
     aperture_text = fr_number(photo.aperture_f, 1) if _is_positive_finite(photo.aperture_f) else ""
     iso_value = photo.iso if isinstance(photo.iso, int) and not isinstance(photo.iso, bool) and photo.iso > 0 else ""
     shutter_text = fr_shutter(photo.exposure_time_s) if _is_positive_finite(photo.exposure_time_s) else ""
+    flash_text = (
+        "" if photo.flash_fired is None else ("Oui" if photo.flash_fired else "Non")
+    )
 
     gps_cell = ""
     if include_gps:
@@ -1822,6 +1826,7 @@ def _row_html(row: PhotoRow, include_gps: bool) -> str:
         f'<td data-v="{num_attr(photo.aperture_f if aperture_text else None)}">{esc(aperture_text)}</td>'
         f'<td data-v="{esc(iso_value)}">{esc(iso_value)}</td>'
         f'<td data-v="{num_attr(photo.exposure_time_s if shutter_text else None)}">{esc(shutter_text)}</td>'
+        f"<td>{esc(flash_text)}</td>"
         f'<td>{"Oui" if photo.has_gps else "Non"}</td>{gps_cell}'
         f"<td>{lecture_cell}</td></tr>"
     )

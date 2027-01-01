@@ -761,6 +761,7 @@ def test_metashape_labels_wrap_without_horizontal_overflow(
     )
     for label in (
         panel.metashape_status_label,
+        panel.machine_info_label,
         panel.metashape_project_label,
     ):
         assert label.wordWrap() is True
@@ -789,6 +790,29 @@ def test_metashape_labels_wrap_without_horizontal_overflow(
         assert right_x < viewport.width()
     project_label = panel.metashape_project_label
     assert project_label.height() >= project_label.heightForWidth(project_label.width())
+    win.close()
+
+
+def test_preparation_help_label_spans_full_panel_width_at_800x600(
+    make_main_window, dataset_dir: Path, qt_app
+) -> None:
+    win = make_main_window(exiftool_client=FakeExifToolClient())
+    _install_report(win, dataset_dir)
+    win.resize(800, 600)
+    win.show()
+    win.go_to_space(2)
+    for _ in range(8):
+        qt_app.processEvents()
+
+    panel = win.preparation_panel
+    label = panel.prep_help_label
+    assert panel.isVisible()
+    # Le texte d'aide occupe toute la largeur du panneau (colonnes 0 à 2),
+    # y compris sous la colonne du bouton et de la case à cocher.
+    checkbox = panel.keep_names_checkbox
+    assert label.geometry().right() >= checkbox.geometry().right()
+    assert label.width() > checkbox.x() - label.x()
+    assert label.height() >= label.heightForWidth(label.width())
     win.close()
 
 

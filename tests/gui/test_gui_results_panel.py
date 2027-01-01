@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
 )
 
+import gui.results_view as results_view_mod
 from config.defaults import default_config
 from core.decisions import DecisionStore
 from core.duplicates import EMPTY_DUPLICATE_PLAN, DuplicateGroupPlan, DuplicatePlan
@@ -25,6 +26,7 @@ from core.models import PhotoStatus, ReadResult, Scope, Severity
 from gui import results_panel as results_panel_module
 from gui.photo_detail import EMPTY_MESSAGE
 from gui.results_panel import ResultsPanel
+from gui.results_view import RejectColumnDelegate, TableColumn
 from gui.session import Session
 from gui.worker_runner import WorkerCoordinator, WorkerTask
 from readers.exiftool_client import ExifToolClient
@@ -38,6 +40,7 @@ from tests.factories import (
     make_report,
     make_summary,
 )
+from tests.gui.results_view_helpers import column_position
 
 
 class _DummyExifToolClient:
@@ -275,7 +278,7 @@ class TestResultsPanelStandalone:
         assert panel.gallery_view_button.isChecked() is False
         assert panel.filter_bar.search.text() == "b.jpg"
         assert panel._filtered_paths() == ["b.jpg"]
-        selected_rows = panel.table.selectionModel().selectedRows(0)
+        selected_rows = panel.table.selectionModel().selectedRows()
         assert len(selected_rows) == 1
         source_index = panel.proxy.mapToSource(selected_rows[0])
         assert panel.model.relative_path(source_index.row()) == "b.jpg"
@@ -308,7 +311,7 @@ class TestResultsPanelStandalone:
         assert panel.timeline_view_button.isChecked() is False
         assert panel.filter_bar.search.text() == "b.jpg"
         assert panel._filtered_paths() == ["b.jpg"]
-        selected_rows = panel.table.selectionModel().selectedRows(0)
+        selected_rows = panel.table.selectionModel().selectedRows()
         assert len(selected_rows) == 1
         source_index = panel.proxy.mapToSource(selected_rows[0])
         assert panel.model.relative_path(source_index.row()) == "b.jpg"
@@ -348,7 +351,7 @@ class TestResultsPanelStandalone:
             panel.model.relative_path(panel.proxy.mapToSource(current).row())
             == "b.jpg"
         )
-        selected_rows = panel.table.selectionModel().selectedRows(0)
+        selected_rows = panel.table.selectionModel().selectedRows()
         assert len(selected_rows) == 1
         source_index = panel.proxy.mapToSource(selected_rows[0])
         assert panel.model.relative_path(source_index.row()) == "b.jpg"
@@ -408,7 +411,7 @@ class TestResultsPanelStandalone:
         pt_b = panel.gps_map._projection.points_by_path["b.jpg"]
         assert panel.gps_map.canvas._center_east_m == pytest.approx(pt_b.east_m)
         assert panel.gps_map.canvas._center_north_m == pytest.approx(pt_b.north_m)
-        selected_rows = panel.table.selectionModel().selectedRows(0)
+        selected_rows = panel.table.selectionModel().selectedRows()
         assert len(selected_rows) == 1
         source_index = panel.proxy.mapToSource(selected_rows[0])
         assert panel.model.relative_path(source_index.row()) == "b.jpg"
@@ -441,7 +444,7 @@ class TestResultsPanelStandalone:
         assert panel.filter_bar.search.text() == "b.jpg"
         assert panel._filtered_paths() == ["b.jpg"]
         assert panel.timeline.selected_paths() == ["b.jpg"]
-        selected_rows = panel.table.selectionModel().selectedRows(0)
+        selected_rows = panel.table.selectionModel().selectedRows()
         assert len(selected_rows) == 1
         source_index = panel.proxy.mapToSource(selected_rows[0])
         assert panel.model.relative_path(source_index.row()) == "b.jpg"
@@ -496,7 +499,7 @@ class TestResultsPanelStandalone:
         pt_b = panel.gps_map._projection.points_by_path["b.jpg"]
         assert panel.gps_map.canvas._center_east_m == pytest.approx(pt_b.east_m)
         assert panel.gps_map.canvas._center_north_m == pytest.approx(pt_b.north_m)
-        selected_rows = panel.table.selectionModel().selectedRows(0)
+        selected_rows = panel.table.selectionModel().selectedRows()
         assert len(selected_rows) == 1
         source_index = panel.proxy.mapToSource(selected_rows[0])
         assert panel.model.relative_path(source_index.row()) == "b.jpg"
@@ -518,11 +521,11 @@ class TestResultsPanelStandalone:
         panel.timeline.select_entry(1, additive=False)
         assert panel._selected_paths() == ["b.jpg"]
         assert "b.jpg" in panel.detail_label.text()
-        assert panel.table.selectionModel().selectedRows(0)
+        assert panel.table.selectionModel().selectedRows()
         assert panel.gallery.selectionModel().selectedIndexes()
 
         panel.timeline.select_entry(1, additive=True)
-        assert panel.table.selectionModel().selectedRows(0) == []
+        assert panel.table.selectionModel().selectedRows() == []
         assert panel.gallery.selectionModel().selectedIndexes() == []
         assert panel.detail_label.text() == EMPTY_MESSAGE
 
@@ -535,11 +538,12 @@ class TestResultsPanelStandalone:
         assert panel.view_stack.currentWidget() is panel.gallery
 
         selection = panel.gallery.selectionModel()
+        reject_column = column_position(panel.model, "reject")
         for path in ("a.jpg", "b.jpg"):
             row = panel.model.row_of(path)
             assert row is not None
             selection.select(
-                panel.proxy.mapFromSource(panel.model.index(row, 0)),
+                panel.proxy.mapFromSource(panel.model.index(row, reject_column)),
                 QItemSelectionModel.Select,
             )
 
@@ -549,7 +553,7 @@ class TestResultsPanelStandalone:
         assert panel._selected_summary() == ("b.jpg", 2)
         table_selected = [
             panel.model.relative_path(panel.proxy.mapToSource(idx).row())
-            for idx in panel.table.selectionModel().selectedRows(0)
+            for idx in panel.table.selectionModel().selectedRows()
         ]
         assert sorted(table_selected) == ["a.jpg", "b.jpg"]
         assert "b.jpg" in panel.detail_label.text()
@@ -565,7 +569,7 @@ class TestResultsPanelStandalone:
         # Vider la sélection de la Galerie vide aussi les 4 vues et le détail.
         selection.clearSelection()
         assert panel._selected_paths() == []
-        assert panel.table.selectionModel().selectedRows(0) == []
+        assert panel.table.selectionModel().selectedRows() == []
         assert panel.timeline.selected_paths() == []
         assert panel.gps_map.selected_paths() == []
         assert panel.detail_label.text() == EMPTY_MESSAGE
@@ -607,15 +611,18 @@ class TestResultsPanelStandalone:
         assert panel.view_stack.currentWidget() is panel.table
 
         selection = panel.table.selectionModel()
+        file_column = column_position(panel.model, "file")
 
         def select_rows(*paths: str) -> None:
             selection.clearSelection()
             for path in paths:
                 row = panel.model.row_of(path)
                 assert row is not None
-                proxy_index = panel.proxy.mapFromSource(panel.model.index(row, 0))
+                proxy_index = panel.proxy.mapFromSource(
+                    panel.model.index(row, file_column)
+                )
                 selection.select(
-                    proxy_index.sibling(proxy_index.row(), 1),
+                    proxy_index,
                     QItemSelectionModel.Select | QItemSelectionModel.Rows,
                 )
 
@@ -708,13 +715,30 @@ class TestResultsPanelStandalone:
         )
 
     @staticmethod
+    def _keyboard_selection_report(tmp_path: Path):
+        t0 = datetime(2026, 1, 1, 10, 0, 0)
+        photos = tuple(
+            make_photo(f"{name}.jpg", datetime_original=t0 + timedelta(minutes=index))
+            for index, name in enumerate("abcdef")
+        )
+        return make_report(
+            photos=photos,
+            summary=make_summary(total_files_detected=6, images_supported=6),
+            source_path=tmp_path,
+            default_dataset_name="Site",
+        )
+
+    @staticmethod
     def _select_rows(panel, *paths: str) -> None:
         selection = panel.table.selectionModel()
         selection.clearSelection()
+        file_column = column_position(panel.model, "file")
         for path in paths:
             row = panel.model.row_of(path)
             assert row is not None
-            proxy_index = panel.proxy.mapFromSource(panel.model.index(row, 0))
+            proxy_index = panel.proxy.mapFromSource(
+                panel.model.index(row, file_column)
+            )
             selection.select(
                 proxy_index,
                 QItemSelectionModel.Select | QItemSelectionModel.Rows,
@@ -752,8 +776,9 @@ class TestResultsPanelStandalone:
         gallery_selection.clearSelection()
         row = panel.model.row_of("b.jpg")
         assert row is not None
+        reject_column = column_position(panel.model, "reject")
         gallery_selection.select(
-            panel.proxy.mapFromSource(panel.model.index(row, 0)),
+            panel.proxy.mapFromSource(panel.model.index(row, reject_column)),
             QItemSelectionModel.Select,
         )
         assert panel._selected_paths() == ["b.jpg"]
@@ -856,10 +881,51 @@ class TestResultsPanelStandalone:
         panel.reset()
         assert panel._selected_paths() == []
         assert panel._selected_summary() == (None, 0)
-        assert panel.table.selectionModel().selectedRows(0) == []
+        assert panel.table.selectionModel().selectedRows() == []
         assert panel.timeline.selected_paths() == []
         assert panel.gps_map.selected_paths() == []
         assert panel.detail_label.text() == EMPTY_MESSAGE
+
+    def test_keyboard_shift_arrow_selection_extends_without_anchor_reset(
+        self, qtbot, tmp_path: Path, qt_app
+    ) -> None:
+        panel, session, _coord = _create_panel(qtbot)
+        _load_report(panel, session, self._keyboard_selection_report(tmp_path))
+        panel.resize(1000, 600)
+        qt_app.processEvents()
+        table = panel.table
+        rect = table.visualRect(
+            panel.proxy.index(0, column_position(panel.model, "file"))
+        )
+        QTest.mouseClick(table.viewport(), Qt.LeftButton, Qt.NoModifier, rect.center())
+        qt_app.processEvents()
+        expected = ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg"]
+        assert table.selected_paths() == expected[:1]
+        assert table.currentIndex().row() == 0
+
+        # La resynchronisation partagée ne doit pas ramener l'index courant
+        # sur la première ligne sélectionnée à chaque Shift+Bas.
+        for count in range(2, 6):
+            QTest.keyClick(table, Qt.Key_Down, Qt.ShiftModifier)
+            qt_app.processEvents()
+            assert table.selected_paths() == expected[:count]
+            assert table.currentIndex().row() == count - 1
+            assert panel.gallery.selected_paths() == expected[:count]
+            assert panel._selected_summary() == (expected[count - 1], count)
+
+        for count in (4, 3, 2):
+            QTest.keyClick(table, Qt.Key_Up, Qt.ShiftModifier)
+            qt_app.processEvents()
+            assert table.selected_paths() == expected[:count]
+            assert table.currentIndex().row() == count - 1
+            assert panel.gallery.selected_paths() == expected[:count]
+
+        # La sélection programmatique (navigation, filtres) continue de
+        # positionner l'index courant dans le tableau et la galerie.
+        panel._select_paths_in_views(["d.jpg"])
+        assert table.selected_paths() == ["d.jpg"]
+        assert table.currentIndex().row() == 3
+        assert panel.gallery.currentIndex().row() == 3
 
     def test_detail_panel_override_and_subclass_priority(
         self, qtbot, tmp_path: Path, monkeypatch
@@ -1210,7 +1276,7 @@ class TestResultsPanelStandalone:
         # 3) Réinitialisation complète
         panel.filter_bar.search.setText("a.jpg")
         panel._apply_group_filter("camera", "any", "Any")
-        idx0 = panel.proxy.index(0, 0)
+        idx0 = panel.proxy.index(0, column_position(panel.model, "file"))
         panel.table.selectionModel().select(
             idx0, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows
         )
@@ -1659,3 +1725,125 @@ class TestDetailPanelSplitter:
         qt_app.processEvents()
         assert panel._detail_sizes_initialized is True
         assert panel.detail_scroll.width() == 440
+
+
+class TestColumnDeclarationPanelConfiguration:
+    def test_permuted_declaration_drives_sort_widths_delegate_and_gallery(
+        self, qtbot, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        original = tuple(results_view_mod.COLUMNS)
+        permuted = tuple(reversed(original))
+        monkeypatch.setattr(results_view_mod, "COLUMNS", permuted)
+
+        panel, session, _coord = _create_panel(qtbot)
+        model = panel.model
+        file_column = column_position(model, "file")
+        reject_column = column_position(model, "reject")
+        assert file_column != 1
+        assert reject_column != 0
+
+        # Tri initial sur « Fichier », largeurs et délégué sur les nouvelles positions.
+        assert (
+            panel.table.horizontalHeader().sortIndicatorSection() == file_column
+        )
+        assert panel.table.horizontalHeader().sortIndicatorOrder() == Qt.AscendingOrder
+        for key, expected_width in (
+            ("reject", 60), ("file", 190), ("datetime", 150),
+        ):
+            assert panel.table.columnWidth(column_position(model, key)) == expected_width
+        assert isinstance(
+            panel.table.itemDelegateForColumn(reject_column), RejectColumnDelegate
+        )
+        assert not isinstance(
+            panel.table.itemDelegateForColumn(file_column), RejectColumnDelegate
+        )
+        assert panel.gallery.modelColumn() == reject_column
+        assert [
+            model.headerData(section, Qt.Horizontal, Qt.DisplayRole)
+            for section in range(model.columnCount())
+        ] == [column.label for column in permuted]
+
+        # Après chargement, le tri initial reste bien celui de « Fichier ».
+        _load_report(panel, session, _build_default_report(tmp_path))
+        assert [
+            panel.proxy.index(row, file_column).data(Qt.DisplayRole)
+            for row in range(panel.proxy.rowCount())
+        ] == ["a.jpg", "b.jpg", "broken.jpg"]
+
+    def test_added_declared_column_is_configured_from_declaration(
+        self, qtbot, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        added = TableColumn(
+            "objectif",
+            "Objectif",
+            width=120,
+            display=lambda _model, record, _status: record.lens_model or "—",
+        )
+        monkeypatch.setattr(
+            results_view_mod, "COLUMNS", (added,) + results_view_mod.COLUMNS
+        )
+
+        panel, _session, _coord = _create_panel(qtbot)
+        model = panel.model
+        reject_column = column_position(model, "reject")
+        file_column = column_position(model, "file")
+        assert column_position(model, "objectif") == 0
+        assert reject_column == 1
+        assert panel.table.columnWidth(0) == 120
+        assert panel.table.columnWidth(reject_column) == 60
+        assert panel.table.columnWidth(file_column) == 190
+        assert isinstance(
+            panel.table.itemDelegateForColumn(reject_column), RejectColumnDelegate
+        )
+        assert (
+            panel.table.horizontalHeader().sortIndicatorSection() == file_column
+        )
+        assert panel.gallery.modelColumn() == reject_column
+
+    @pytest.mark.parametrize("removed_key", ["dimensions", "reject"])
+    def test_removed_declared_column_leaves_panel_configuration_consistent(
+        self,
+        qtbot,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        removed_key: str,
+    ) -> None:
+        removed = tuple(
+            column
+            for column in results_view_mod.COLUMNS
+            if column.key != removed_key
+        )
+        monkeypatch.setattr(results_view_mod, "COLUMNS", removed)
+
+        panel, session, _coord = _create_panel(qtbot)
+        model = panel.model
+        assert model.column_index(removed_key) is None
+        file_column = column_position(model, "file")
+        reject_column = model.column_index("reject")
+        assert (
+            panel.table.horizontalHeader().sortIndicatorSection() == file_column
+        )
+        assert panel.table.columnWidth(file_column) == 190
+        assert panel.table.columnWidth(
+            column_position(model, "datetime")
+        ) == 150
+        if reject_column is not None:
+            assert panel.table.columnWidth(reject_column) == 60
+            assert isinstance(
+                panel.table.itemDelegateForColumn(reject_column),
+                RejectColumnDelegate,
+            )
+            assert panel.gallery.modelColumn() == reject_column
+        else:
+            assert not isinstance(
+                panel.table.itemDelegateForColumn(file_column),
+                RejectColumnDelegate,
+            )
+            assert 0 <= panel.gallery.modelColumn() < model.columnCount()
+
+        _load_report(panel, session, _build_default_report(tmp_path))
+        assert panel.proxy.rowCount() == 3
+        assert [
+            panel.proxy.index(row, file_column).data(Qt.DisplayRole)
+            for row in range(panel.proxy.rowCount())
+        ] == ["a.jpg", "b.jpg", "broken.jpg"]

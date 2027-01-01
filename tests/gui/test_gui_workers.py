@@ -63,8 +63,8 @@ class FakePreparer:
         self.calls.append(("archive",))
         return ("_Rejected_ancien",)
 
-    def build_plan(self, name, decisions, keep_names=False):
-        self.calls.append(("build_plan", name, decisions, keep_names))
+    def build_plan(self, name, decisions, keep_names=False, start_index=1):
+        self.calls.append(("build_plan", name, decisions, keep_names, start_index))
         return f"plan:{name}"
 
     def execute(self, plan, cancel_check=None, callbacks=None, archived_dirs=()):
@@ -107,8 +107,15 @@ class _RealPreparerDouble(DatasetPreparer):
         finally:
             self.lock_events.append("exit")
 
-    def build_plan(self, dataset_name: str, decisions, *, keep_names: bool = False):
-        del dataset_name, decisions, keep_names
+    def build_plan(
+        self,
+        dataset_name: str,
+        decisions,
+        *,
+        keep_names: bool = False,
+        start_index: int = 1,
+    ):
+        del dataset_name, decisions, keep_names, start_index
         self.calls.append("build_plan")
         return self.build_hook() if self.build_hook is not None else self.next_plan
 
@@ -445,7 +452,20 @@ class TestPreparationWorker:
         )
         worker2.run()
         assert preparer2.calls == [
-            ("build_plan", "Site", snapshot, True),
+            ("build_plan", "Site", snapshot, True, 1),
+            ("execute", "plan:Site", ()),
+        ]
+
+        preparer3 = FakePreparer()
+        worker3 = PreparationWorker(
+            _fake_preparer(preparer3),
+            dataset_name="Site",
+            decisions=snapshot,
+            start_index=5,
+        )
+        worker3.run()
+        assert preparer3.calls == [
+            ("build_plan", "Site", snapshot, False, 5),
             ("execute", "plan:Site", ()),
         ]
 

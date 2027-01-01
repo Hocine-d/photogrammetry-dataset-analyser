@@ -18,7 +18,7 @@ from typing import Any, cast
 import pytest
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QDialog, QLabel, QMessageBox, QPushButton
+from PySide6.QtWidgets import QDialog, QGridLayout, QLabel, QMessageBox, QPushButton
 
 from core.models import PhotoStatus
 from gui.preparation_panel import PreparationPanel
@@ -441,14 +441,75 @@ def test_preparation_name_live_preview_and_validation(make_main_window, dataset_
     assert panel.prepare_button.isEnabled()
     assert panel.prepare_button.toolTip() == ""
 
+    # Numéro de départ : aperçu live et élargissement sur le dernier numéro.
+    assert panel.start_index_label.text() == "Numérotation de départ :"
+    assert panel.start_index_label.toolTip() == (
+        "Numéro attribué à la première photographie renommée."
+    )
+    assert panel.start_index() == 1
+    assert panel.start_index_spin.alignment() == Qt.AlignCenter
+    panel.start_index_spin.setValue(5)
+    assert panel.start_index() == 5
+    assert "Aperçu : ok_05.jpg … ok_06.jpg" in panel.prep_help_label.text()
+    panel.start_index_spin.setValue(0)
+    assert "Aperçu : ok_00.jpg … ok_01.jpg" in panel.prep_help_label.text()
+    panel.start_index_spin.setValue(99)
+    assert "Aperçu : ok_099.jpg … ok_100.jpg" in panel.prep_help_label.text()
+    assert panel.prepare_button.isEnabled()
+    panel.start_index_spin.setValue(1)
+    assert "Aperçu : ok_01.jpg … ok_02.jpg" in panel.prep_help_label.text()
+
     panel.keep_names_checkbox.setChecked(True)
     assert not panel.dataset_name_edit.isEnabled()
+    assert not panel.start_index_spin.isEnabled()
     assert "Aperçu" not in panel.prep_help_label.text()
     assert "garderont les noms actuels" in panel.prep_help_label.text()
     assert panel.prepare_button.text() == "Déplacer les rejets uniquement…"
     panel.keep_names_checkbox.setChecked(False)
     assert panel.dataset_name_edit.isEnabled()
+    assert panel.start_index_spin.isEnabled()
     assert "Aperçu : ok_01.jpg … ok_02.jpg" in panel.prep_help_label.text()
+
+    # Réinitialisation (nouvelle analyse) : le numéro de départ revient à 1.
+    panel.start_index_spin.setValue(42)
+    panel.reset()
+    assert panel.start_index() == 1
+    assert panel.start_index_spin.isEnabled()
+
+
+def test_preparation_start_index_spin_visible_under_app_stylesheet(
+    make_main_window, dataset_dir: Path, qt_app
+) -> None:
+    report = make_report(source_path=dataset_dir, photos=(make_photo("a.jpg"),))
+    win = make_main_window(exiftool_client=FakeExifToolClient())
+    _install_complete_report(win, report)
+    win.resize(1280, 768)
+    win.show()
+    win.go_to_space(2)
+    for _ in range(8):
+        qt_app.processEvents()
+
+    spin = win.preparation_panel.start_index_spin
+    edit = spin.lineEdit()
+    # Régression : ButtonSymbols.NoButtons combiné au padding de la feuille de
+    # style applicative réduisait le QLineEdit interne à 1 px (valeur invisible).
+    assert edit.width() > 1
+    assert edit.width() >= spin.width() // 2
+    assert edit.isVisible()
+    assert edit.text() == "1"
+    # Champs nom et numérotation de même hauteur réduite (34 px, centrés).
+    assert win.preparation_panel.dataset_name_edit.height() == spin.height() == 34
+    # Texte d'aide aligné à gauche sur les libellés : pas de padding QSS (qui
+    # décale le RichText d'environ 3 px), espacement haut par marges de contenu.
+    help_label = win.preparation_panel.prep_help_label
+    assert help_label.contentsMargins().left() == 0
+    assert help_label.contentsMargins().top() == 12
+    assert "padding" not in help_label.styleSheet()
+    # Interlignes de la grille resserrés à 4 px (écarts de lignes égaux à 29 px).
+    layout = win.preparation_panel.layout()
+    assert isinstance(layout, QGridLayout)
+    assert layout.verticalSpacing() == 4
+    win.close()
 
 
 def test_preparation_precheck_dialog_wordwrap_tooltip_and_conditional_help(
@@ -540,15 +601,19 @@ def test_preparation_flow_keeps_panels_locked_until_preview_and_aborts_cleanly(
         "precheck",
         lambda self: make_precheck(can_proceed=True),
     )
-    monkeypatch.setattr(
-        dataset_preparer.DatasetPreparer,
-        "build_plan",
-        lambda self, name, decisions, keep_names=False: make_preparation_plan(
+    build_plan_calls: list[dict[str, Any]] = []
+
+    def fake_build_plan(self, name, decisions, *, keep_names=False, start_index=1):
+        build_plan_calls.append(
+            {"name": name, "keep_names": keep_names, "start_index": start_index}
+        )
+        return make_preparation_plan(
             source_path=dataset_dir,
             dataset_name="dataset",
             operations=cast(Any, operations),
-        ),
-    )
+        )
+
+    monkeypatch.setattr(dataset_preparer.DatasetPreparer, "build_plan", fake_build_plan)
     captured: dict[str, Any] = {}
 
     def fake_question(_parent, title, text, *_args, **_kwargs):
@@ -562,6 +627,7 @@ def test_preparation_flow_keeps_panels_locked_until_preview_and_aborts_cleanly(
         captured["inputs_locked"] = (
             not win.preparation_panel.dataset_name_edit.isEnabled()
             and not win.preparation_panel.keep_names_checkbox.isEnabled()
+            and not win.preparation_panel.start_index_spin.isEnabled()
         )
         captured["settings_locked"] = not win.source_panel.settings_button.isEnabled()
         captured["exif_locked"] = not win.exif_panel.exif_export_button.isEnabled()
@@ -569,6 +635,7 @@ def test_preparation_flow_keeps_panels_locked_until_preview_and_aborts_cleanly(
         return QMessageBox.No
 
     monkeypatch.setattr(QMessageBox, "question", fake_question)
+    win.preparation_panel.start_index_spin.setValue(7)
     win.preparation_panel.prepare_button.click()
     qtbot.waitUntil(
         lambda: "text" in captured and win.preparation_panel.prepare_button.isEnabled(),
@@ -578,6 +645,8 @@ def test_preparation_flow_keeps_panels_locked_until_preview_and_aborts_cleanly(
     assert captured["title"] == "Aperçu de la préparation"
     assert "a.jpg → dataset_01.jpg" in captured["text"]
     assert "b.jpg : failed_io (disque plein)" in captured["text"]
+    assert "Numérotation : de 7 à 8" in captured["text"]
+    assert build_plan_calls == [{"name": "dataset", "keep_names": False, "start_index": 7}]
     assert captured["progress_visible"] is True
     assert captured["preview_stage"] == "Précontrôle de la préparation…"
     assert captured["analysis_progress_hidden"] is True
@@ -593,6 +662,7 @@ def test_preparation_flow_keeps_panels_locked_until_preview_and_aborts_cleanly(
     assert win.preparation_panel.prepare_button.text() == "Déplacer les rejets et renommer…"
     assert win.preparation_panel.dataset_name_edit.isEnabled()
     assert win.preparation_panel.keep_names_checkbox.isEnabled()
+    assert win.preparation_panel.start_index_spin.isEnabled()
     assert win.source_panel.settings_button.isEnabled()
     assert win.exif_panel.exif_export_button.isEnabled()
     assert win.preparation_panel.prep_progress_bar.isHidden()

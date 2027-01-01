@@ -62,6 +62,8 @@ class TestGrouping:
     def test_lens_group_normalizes_key_but_keeps_display(self) -> None:
         photo = make_photo(lens_model="RF 24-70mm")
         assert lens_group(photo) == ("rf 24-70mm", "RF 24-70mm")
+        assert lens_group(make_photo(lens_model="   ")) == (None, None)
+        assert lens_group(make_photo()) == (None, None)
 
     def test_focal_group_rounds_and_skips_invalid(self) -> None:
         assert focal_group(make_photo(focal_length_mm=35.04), 0.1) == (35.0, 35.0)
@@ -73,8 +75,11 @@ class TestGrouping:
         photo = make_photo(focal_length_mm=value)
         assert focal_group(photo, 0.1) == (None, 0.0)
 
-    def test_white_balance_group_keeps_raw_value(self) -> None:
-        assert white_balance_group(make_photo(white_balance="Auto")) == ("Auto", "Auto")
+    def test_white_balance_group_normalizes_key_but_keeps_display(self) -> None:
+        assert white_balance_group(make_photo(white_balance="Auto")) == ("auto", "Auto")
+        assert white_balance_group(make_photo(white_balance="AUTO")) == ("auto", "AUTO")
+        assert white_balance_group(make_photo(white_balance=" auto ")) == ("auto", " auto ")
+        assert white_balance_group(make_photo(white_balance="   ")) == (None, None)
         assert white_balance_group(make_photo()) == (None, None)
 
     def test_dimension_group(self) -> None:

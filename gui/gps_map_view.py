@@ -10,10 +10,18 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from html import escape as html_escape
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractProxyModel, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractProxyModel,
+    QPoint,
+    QPointF,
+    QRectF,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QMouseEvent,
@@ -48,6 +56,14 @@ from core.models import (
     PhotoRecord,
     PhotoStatus,
     Severity,
+    is_naive_datetime,
+)
+from core.time_range import (
+    AWARE_BASE,
+    NAIVE_BASE,
+    TimeSession,
+    refine_with_subsec,
+    split_time_sessions,
 )
 from gui import CONTEXT_MENU_QSS
 from gui.gps_projection import (
@@ -58,12 +74,23 @@ from gui.gps_projection import (
     nice_metric_step,
     project_photos,
 )
+from gui.report_precompute import get_precompute
+from gui.ui_helpers import (
+    _COMBO_POPUP_MARGIN as _COMBO_POPUP_MARGIN,
+)
+from gui.ui_helpers import (
+    _CompactPopupComboBox,
+)
+from gui.ui_helpers import (
+    _CompactPopupItemDelegate as _CompactPopupItemDelegate,
+)
 from gui.workflow_state import (
     LOCK_REASON_DUPLICATES,
     lock_reason_menu_label,
     lock_reason_tooltip,
     model_lock_reason,
 )
+from rules.base_rule import normalize_text_key
 from rules.catalog import RuleCategory, rule_category
 
 _STATUS_COLORS: dict[PhotoStatus, QColor] = {
@@ -88,19 +115,10 @@ _PALETTES: dict[str, tuple[tuple[int, int, int], ...]] = {
         (234, 179, 8),
         (239, 68, 68),
     ),
-    "Océan": (
-        (30, 58, 138),
-        (14, 116, 144),
-        (20, 184, 166),
-        (103, 232, 249),
-    ),
-    "Braise": (
-        (153, 27, 27),
-        (220, 38, 38),
-        (249, 115, 22),
-        (250, 204, 21),
-    ),
 }
+
+# Palette unique et fixe de la Carte GPS (sélecteur retiré de la barre d'outils).
+_COLOR_PALETTE = "Spectral"
 
 _COLOR_MODES: tuple[str, ...] = (
     "Statut",
@@ -109,6 +127,49 @@ _COLOR_MODES: tuple[str, ...] = (
     "Appareil",
     "Focale",
     "Niveau",
+)
+# Premier mode = valeur par défaut, préfixé par le libellé du champ dans la liste.
+_DEFAULT_COLOR_MODE = _COLOR_MODES[0]
+_LABEL_MODES: tuple[str, ...] = ("Aucune", "Ordre", "Fichier", "Altitude", "Heure")
+_DEFAULT_LABEL_MODE = "Aucune"
+_COLOR_COMBO_MAX_WIDTH = 190
+_SESSION_COMBO_MAX_WIDTH = 210
+_LABEL_COMBO_MAX_WIDTH = 190
+_LABEL_MAX_WIDTH_PX = 140
+_LABEL_FONT_POINT_SIZE = 8
+_LABEL_BG_COLOR = QColor(17, 22, 29, 205)
+_LABEL_TEXT_COLOR = QColor("#cbd5e1")
+_LABEL_ACTIVE_TEXT_COLOR = QColor("#ffffff")
+_LABEL_REJECTED_TEXT_ALPHA = 170
+_LABEL_PADDING_H = 3.0
+_LABEL_PADDING_V = 1.0
+_LABEL_OFFSET_PX = 5.0
+_LABEL_OVERLAP_PADDING_PX = 2.0
+_LABEL_VIEWPORT_MARGIN_PX = 160.0
+_LABEL_CORNER_RADIUS_PX = 3.0
+
+_SESSION_TOOLTIP = (
+    "Vue par session : « Toutes » affiche toutes les photographies "
+    "géolocalisées visibles ; choisir une session isole ses photographies et "
+    "recalcule le cadrage, les statistiques et l'export PNG.\n"
+    "Découpage identique au Profil dataset et au rapport HTML : "
+    "max(30 min, 4 × intervalle médian haut), dates sans et avec fuseau "
+    "séparées, dates suspectes exclues.\n"
+    "Les photographies sans date ou à date suspecte restent visibles "
+    "uniquement dans « Toutes »."
+)
+_SESSION_DISABLED_TOOLTIP = (
+    "Aucune segmentation par session possible dans la vue courante."
+)
+_LABEL_TOOLTIP = (
+    "Étiquettes des points : « Aucune » (défaut), « Ordre » (numéro "
+    "d'acquisition dans la scène affichée), « Fichier » (nom du fichier), "
+    "« Altitude » ou « Heure » (heure murale pour une date sans fuseau, UTC "
+    "pour une date avec fuseau).\n"
+    "Les étiquettes qui se chevaucheraient sont masquées ; la barre d'échelle "
+    "et la flèche du Nord restent dégagées.\n"
+    "En mode « Ordre », l'ordre est masqué si la scène mêle dates sans et avec "
+    "fuseau : isolez une session."
 )
 
 _MUTED_HEX = "#6b7280"
@@ -142,6 +203,25 @@ def _status_display_label(status: PhotoStatus) -> str:
     return PHOTO_STATUS_LABELS[status.value]
 
 
+def _format_altitude_label(altitude_m: float | None) -> str:
+    """Étiquette d'altitude en français (virgule, espace insécable, 1 décimale)."""
+    if altitude_m is None or not math.isfinite(altitude_m):
+        return ""
+    text = f"{altitude_m:.1f}".replace(".", ",")
+    if text == "-0,0":
+        text = "0,0"
+    return f"{text}\u00a0m"
+
+
+def _format_time_label(moment: datetime | None) -> str:
+    """Étiquette d'heure : heure murale sans fuseau, instant UTC avec fuseau."""
+    if moment is None:
+        return ""
+    if is_naive_datetime(moment):
+        return moment.strftime("%H:%M:%S")
+    return f"{moment.astimezone(UTC).strftime('%H:%M:%S')}\u00a0UTC"
+
+
 @dataclass(frozen=True, slots=True)
 class _RenderedNode:
     point: ProjectedPoint
@@ -149,6 +229,8 @@ class _RenderedNode:
     status: PhotoStatus
     severity: Severity | None
     color: QColor
+    label: str = ""
+    order_rank: int | None = None
 
 
 class _GpsMapCanvas(QWidget):
@@ -168,7 +250,7 @@ class _GpsMapCanvas(QWidget):
         lock_reason_getter: Callable[[], str | None] | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(320)
+        self.setMinimumHeight(280)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
 
@@ -178,6 +260,8 @@ class _GpsMapCanvas(QWidget):
         self._nodes: tuple[_RenderedNode, ...] = ()
         self._nodes_by_path: dict[str, _RenderedNode] = {}
         self._visible_nodes: list[_RenderedNode] = []
+        self._label_mode = _DEFAULT_LABEL_MODE
+        self._placed_labels: dict[str, QRectF] = {}
 
         self._hide_rejected = False
         self._show_track = True
@@ -242,6 +326,9 @@ class _GpsMapCanvas(QWidget):
         self._include_outliers = enabled
         self._rebuild_visible_nodes()
         self.fit_view()
+
+    def set_label_mode(self, mode: str) -> None:
+        self._label_mode = mode
 
     def select_paths(self, paths: Sequence[str], *, center: bool = False) -> None:
         available = [p for p in paths if p in self._nodes_by_path]
@@ -621,6 +708,7 @@ class _GpsMapCanvas(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.fillRect(self.rect(), _BG_COLOR)
+        self._placed_labels = {}
 
         if not self._projection.has_points:
             self._paint_empty_state(painter)
@@ -636,6 +724,7 @@ class _GpsMapCanvas(QWidget):
         if self._show_track:
             self._paint_tracks(painter)
         self._paint_points(painter)
+        self._paint_labels(painter)
         self._paint_scale_bar(painter)
         self._paint_north_arrow(painter)
         if self._drag_mode == "box":
@@ -741,12 +830,20 @@ class _GpsMapCanvas(QWidget):
             right = QPointF(mid.x() - ux * 3.5 - px * 3.0, mid.y() - uy * 3.5 - py * 3.0)
             painter.drawPolygon(QPolygonF([tip, left, right]))
 
+    @staticmethod
+    def _point_radius(*, selected: bool, hovered: bool) -> float:
+        if selected:
+            return 5.5
+        if hovered:
+            return 5.0
+        return 4.0
+
     def _paint_points(self, painter: QPainter) -> None:
         for node in self._visible_nodes:
             sp = self._world_to_screen(node.point.east_m, node.point.north_m)
             is_selected = node.point.relative_path in self._selected_paths
             is_hovered = node.point.relative_path == self._hovered_path
-            radius = 5.5 if is_selected else (5.0 if is_hovered else 4.0)
+            radius = self._point_radius(selected=is_selected, hovered=is_hovered)
 
             fill = QColor(node.color)
             if node.status == PhotoStatus.REJECTED:
@@ -778,6 +875,102 @@ class _GpsMapCanvas(QWidget):
                     QPointF(sp.x() + 2.6, sp.y() - 2.6),
                     QPointF(sp.x() - 2.6, sp.y() + 2.6),
                 )
+
+    # ------------------------------------------------------------ Étiquettes
+    def _scale_bar_reserved_rect(self) -> QRectF:
+        """Zone occupée par la barre d'échelle et son libellé (bas gauche)."""
+        return QRectF(4.0, self.height() - 56.0, 224.0, 52.0)
+
+    def _north_arrow_reserved_rect(self) -> QRectF:
+        """Zone occupée par la flèche du Nord et sa lettre (haut droite)."""
+        return QRectF(self.width() - 48.0, 12.0, 44.0, 56.0)
+
+    def _label_sort_key(self, node: _RenderedNode) -> tuple[int, int, str]:
+        path = node.point.relative_path
+        if path == self._hovered_path:
+            group = 0
+        elif path in self._selected_paths:
+            group = 1
+        else:
+            group = 2
+        rank = node.order_rank if node.order_rank is not None else 0
+        return (group, rank, path)
+
+    def _paint_labels(self, painter: QPainter) -> None:
+        if self._label_mode == _DEFAULT_LABEL_MODE:
+            return
+        bounds = QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -2.0)
+        occupied: list[QRectF] = [
+            self._scale_bar_reserved_rect(),
+            self._north_arrow_reserved_rect(),
+        ]
+        margin = _LABEL_VIEWPORT_MARGIN_PX
+        width = float(self.width())
+        height = float(self.height())
+        candidates = sorted(self._visible_nodes, key=self._label_sort_key)
+        painter.save()
+        try:
+            font = painter.font()
+            font.setPointSize(_LABEL_FONT_POINT_SIZE)
+            for node in candidates:
+                if not node.label:
+                    continue
+                path = node.point.relative_path
+                sp = self._world_to_screen(node.point.east_m, node.point.north_m)
+                if not (
+                    -margin <= sp.x() <= width + margin
+                    and -margin <= sp.y() <= height + margin
+                ):
+                    continue
+                selected = path in self._selected_paths
+                hovered = path == self._hovered_path
+                font.setBold(selected or hovered)
+                painter.setFont(font)
+                text = node.label
+                if self._label_mode == "Fichier":
+                    text = painter.fontMetrics().elidedText(
+                        text, Qt.ElideMiddle, _LABEL_MAX_WIDTH_PX
+                    )
+                if not text:
+                    continue
+                metrics = painter.fontMetrics()
+                box_w = metrics.horizontalAdvance(text) + 2.0 * _LABEL_PADDING_H
+                box_h = metrics.height() + 2.0 * _LABEL_PADDING_V
+                radius = self._point_radius(selected=selected, hovered=hovered)
+                x = sp.x() + radius + _LABEL_OFFSET_PX
+                if x + box_w > bounds.right():
+                    x = sp.x() - radius - _LABEL_OFFSET_PX - box_w
+                y = sp.y() - box_h * 0.5
+                y = min(max(y, bounds.top()), bounds.bottom() - box_h)
+                rect = QRectF(x, y, box_w, box_h)
+                if not bounds.contains(rect):
+                    continue
+                padded = rect.adjusted(
+                    -_LABEL_OVERLAP_PADDING_PX,
+                    -_LABEL_OVERLAP_PADDING_PX,
+                    _LABEL_OVERLAP_PADDING_PX,
+                    _LABEL_OVERLAP_PADDING_PX,
+                )
+                if any(padded.intersects(other) for other in occupied):
+                    continue
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(_LABEL_BG_COLOR)
+                painter.drawRoundedRect(
+                    rect, _LABEL_CORNER_RADIUS_PX, _LABEL_CORNER_RADIUS_PX
+                )
+                text_color = QColor(
+                    _LABEL_ACTIVE_TEXT_COLOR
+                    if (selected or hovered)
+                    else _LABEL_TEXT_COLOR
+                )
+                if node.status == PhotoStatus.REJECTED:
+                    text_color.setAlpha(_LABEL_REJECTED_TEXT_ALPHA)
+                painter.setPen(text_color)
+                painter.drawText(rect, Qt.AlignCenter, text)
+                occupied.append(rect)
+                self._placed_labels[path] = rect
+        finally:
+            painter.restore()
 
     def _paint_scale_bar(self, painter: QPainter) -> None:
         target_px = 110.0
@@ -848,10 +1041,19 @@ class PhotoGpsMapView(QWidget):
         self._rejections_locked_override = False
 
         self._photos_by_path: dict[str, PhotoRecord] = {}
+        self._proxy_photos: tuple[PhotoRecord, ...] = ()
         self._visible_photos: tuple[PhotoRecord, ...] = ()
+        self._proxy_point_paths: frozenset[str] = frozenset()
         self._statuses: dict[str, PhotoStatus] = {}
         self._severities: dict[str, Severity] = {}
         self._source_path: Path | None = None
+        self._category_labels: dict[str, str] = {}
+
+        self._base_sessions: tuple[TimeSession, ...] = ()
+        self._base_sessions_mixed = False
+        self._session_index_by_path: dict[str, int] = {}
+        self._selected_session: int | None = None
+        self._last_external_selection: tuple[str, ...] | None = None
 
         self._base_projection: GpsProjectionResult = project_photos(())
         self._projection: GpsProjectionResult = self._base_projection
@@ -862,34 +1064,45 @@ class PhotoGpsMapView(QWidget):
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(4)
 
         row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        row1.addWidget(QLabel("Couleur :"))
-        self.color_combo = QComboBox()
-        self.color_combo.addItems(list(_COLOR_MODES))
+        row1.setSpacing(6)
+        self.color_combo = _CompactPopupComboBox()
+        for color_mode in _COLOR_MODES:
+            text = (
+                f"Couleur : {color_mode}"
+                if color_mode == _DEFAULT_COLOR_MODE
+                else color_mode
+            )
+            self.color_combo.addItem(text, color_mode)
+        self.color_combo.setMaximumWidth(_COLOR_COMBO_MAX_WIDTH)
         row1.addWidget(self.color_combo)
 
-        row1.addWidget(QLabel("Palette :"))
-        self.palette_combo = QComboBox()
-        self.palette_combo.addItems(list(_PALETTES.keys()))
-        row1.addWidget(self.palette_combo)
+        self.session_combo = _CompactPopupComboBox()
+        self.session_combo.addItem("Session : Toutes", -1)
+        self.session_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        self.session_combo.setMaximumWidth(_SESSION_COMBO_MAX_WIDTH)
+        self.session_combo.setEnabled(False)
+        self.session_combo.setToolTip(_SESSION_DISABLED_TOOLTIP)
+        row1.addWidget(self.session_combo)
 
-        self.track_checkbox = QCheckBox("Trajectoire")
-        self.track_checkbox.setChecked(True)
-        row1.addWidget(self.track_checkbox)
-
-        self.grid_checkbox = QCheckBox("Grille métrique")
-        self.grid_checkbox.setChecked(True)
-        row1.addWidget(self.grid_checkbox)
-
-        self.hide_rejected_checkbox = QCheckBox("Masquer rejetées")
-        row1.addWidget(self.hide_rejected_checkbox)
-
-        self.include_outliers_checkbox = QCheckBox("Inclure points éloignés")
-        self.include_outliers_checkbox.setEnabled(False)
-        row1.addWidget(self.include_outliers_checkbox)
+        self.label_combo = _CompactPopupComboBox()
+        for label_mode in _LABEL_MODES:
+            text = (
+                f"Étiquettes : {label_mode}"
+                if label_mode == _DEFAULT_LABEL_MODE
+                else label_mode
+            )
+            self.label_combo.addItem(text, label_mode)
+        self.label_combo.setCurrentIndex(
+            self.label_combo.findData(_DEFAULT_LABEL_MODE)
+        )
+        self.label_combo.setMaximumWidth(_LABEL_COMBO_MAX_WIDTH)
+        self.label_combo.setToolTip(_LABEL_TOOLTIP)
+        row1.addWidget(self.label_combo)
 
         row1.addStretch(1)
 
@@ -900,6 +1113,34 @@ class PhotoGpsMapView(QWidget):
         row1.addWidget(self.export_button)
 
         layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(16)
+        self.track_checkbox = QCheckBox("Trajectoire")
+        self.track_checkbox.setChecked(True)
+        self.track_checkbox.setToolTip(
+            "Relie les photographies géolocalisées dans l'ordre chronologique "
+            "(dates sans fuseau et avec fuseau séparées).\n"
+            "La ligne est coupée au-delà du seuil automatique du dossier : "
+            "max(30 min, 4 × intervalle médian haut), calculé sur l'ensemble "
+            "du dossier comme dans le Profil et le rapport HTML (chaque groupe "
+            "de fuseau garde son propre seuil)."
+        )
+        row2.addWidget(self.track_checkbox)
+
+        self.grid_checkbox = QCheckBox("Grille")
+        self.grid_checkbox.setChecked(True)
+        row2.addWidget(self.grid_checkbox)
+
+        self.hide_rejected_checkbox = QCheckBox("Masquer rejetées")
+        row2.addWidget(self.hide_rejected_checkbox)
+
+        self.include_outliers_checkbox = QCheckBox("Inclure points éloignés")
+        self.include_outliers_checkbox.setEnabled(False)
+        row2.addWidget(self.include_outliers_checkbox)
+
+        row2.addStretch(1)
+        layout.addLayout(row2)
 
         self.canvas = _GpsMapCanvas(
             self._is_rejections_locked,
@@ -932,9 +1173,8 @@ class PhotoGpsMapView(QWidget):
         self.color_combo.currentIndexChanged.connect(
             lambda: self._rebuild_scene(preserve_view=True)
         )
-        self.palette_combo.currentIndexChanged.connect(
-            lambda: self._rebuild_scene(preserve_view=True)
-        )
+        self.session_combo.currentIndexChanged.connect(self._on_session_selected)
+        self.label_combo.currentIndexChanged.connect(self._on_label_mode_changed)
         self.track_checkbox.toggled.connect(self.canvas.set_show_track)
         self.grid_checkbox.toggled.connect(self.canvas.set_show_grid)
         self.hide_rejected_checkbox.toggled.connect(self.canvas.set_hide_rejected)
@@ -944,11 +1184,31 @@ class PhotoGpsMapView(QWidget):
         self.fit_button.clicked.connect(self.canvas.fit_view)
         self.export_button.clicked.connect(self.export_png)
 
-        self.canvas.selectionChanged.connect(self.selectionChanged)
+        self.canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self.canvas.rejectionRequested.connect(self.rejectionRequested)
         self.canvas.showInTableRequested.connect(self.showInTableRequested)
         self.canvas.showInGalleryRequested.connect(self.showInGalleryRequested)
         self.canvas.showInTimelineRequested.connect(self.showInTimelineRequested)
+
+    def _on_canvas_selection_changed(self, paths: list[str]) -> None:
+        # Un clic utilisateur remplace la dernière sélection externe : elle ne
+        # doit pas ressurgir au retour sur « Toutes ».
+        self._last_external_selection = None
+        self.selectionChanged.emit(paths)
+
+    def _on_session_selected(self, index: int) -> None:
+        if index < 0:
+            return
+        data = self.session_combo.itemData(index)
+        selected = None if data in (None, -1) else int(data)
+        if selected == self._selected_session:
+            return
+        self._selected_session = selected
+        self._apply_session_filter(reset_view=True)
+        self._refresh_session_controls()
+
+    def _on_label_mode_changed(self, _index: int) -> None:
+        self._rebuild_scene(preserve_view=True)
 
     # ------------------------------------------------------- Liaison modèle / rapport
     def set_model(self, proxy: QAbstractProxyModel) -> None:
@@ -967,19 +1227,141 @@ class PhotoGpsMapView(QWidget):
                 lambda *_args: self.sync_statuses_from_model()
             )
 
+    def _rebuild_base_sessions(self, photos: Sequence[PhotoRecord]) -> None:
+        """Ancre le découpage des sessions sur le jeu complet (numérotation stable)."""
+        split = split_time_sessions(photos)
+        self._base_sessions = split.sessions
+        bases = {session.base for session in split.sessions}
+        self._base_sessions_mixed = NAIVE_BASE in bases and AWARE_BASE in bases
+        self._session_index_by_path = {
+            photo.relative_path: index
+            for index, session in enumerate(split.sessions)
+            for photo in session.photos
+        }
+
+    def _session_point_count(self, index: int) -> int:
+        session = self._base_sessions[index]
+        return sum(
+            1
+            for photo in session.photos
+            if photo.relative_path in self._proxy_point_paths
+        )
+
+    def _apply_session_filter(self, *, reset_view: bool) -> None:
+        """Recalcule la scène affichée pour la session isolée (ou « Toutes »)."""
+        if (
+            self._selected_session is not None
+            and self._session_point_count(self._selected_session) == 0
+        ):
+            self._selected_session = None
+        if self._selected_session is None:
+            visible = self._proxy_photos
+        else:
+            selected = self._selected_session
+            visible = tuple(
+                photo
+                for photo in self._proxy_photos
+                if self._session_index_by_path.get(photo.relative_path) == selected
+            )
+        self._visible_photos = visible
+        self._projection = filter_projection(self._base_projection, visible)
+        self._sync_outlier_toggle()
+        self._rebuild_scene(preserve_view=not reset_view)
+        if self._last_external_selection is not None:
+            self.canvas.select_paths(self._last_external_selection, center=False)
+
+    def _refresh_session_controls(self) -> None:
+        proxy_paths = {photo.relative_path for photo in self._proxy_photos}
+        options: list[tuple[str, int, str]] = [
+            (
+                "Session : Toutes",
+                -1,
+                "Affiche toutes les photographies géolocalisées visibles.",
+            )
+        ]
+        selectable: list[tuple[int, int]] = []
+        for index, session in enumerate(self._base_sessions):
+            plotted = self._session_point_count(index)
+            if plotted <= 0:
+                continue
+            selectable.append((index, plotted))
+            number = index + 1
+            total = sum(
+                1 for photo in session.photos if photo.relative_path in proxy_paths
+            )
+            if self._base_sessions_mixed:
+                base_label = "sans" if session.base == NAIVE_BASE else "avec"
+                text = f"Session : {number} · {base_label} ({plotted})"
+            else:
+                text = f"Session : {number} ({plotted})"
+            tip = f"Session {number} : {plotted} photographie(s) géolocalisée(s)"
+            if total > plotted:
+                tip += (
+                    f" sur {total} photographie(s) de la session visibles dans "
+                    "le filtre courant"
+                )
+            if self._base_sessions_mixed:
+                tip += (
+                    " (avec fuseau, heure UTC)"
+                    if session.base != NAIVE_BASE
+                    else " (sans fuseau, heure du boîtier)"
+                )
+            options.append((text, index, tip))
+
+        has_choice = len(selectable) >= 2 or (
+            len(selectable) == 1
+            and len(self._proxy_point_paths) > selectable[0][1]
+        )
+        existing = tuple(
+            self.session_combo.itemData(i) for i in range(self.session_combo.count())
+        )
+        desired = tuple(data for _text, data, _tip in options)
+        self.session_combo.blockSignals(True)
+        try:
+            if existing != desired:
+                self.session_combo.clear()
+                for text, data, tip in options:
+                    self.session_combo.addItem(text, data)
+                    self.session_combo.setItemData(
+                        self.session_combo.count() - 1, tip, Qt.ToolTipRole
+                    )
+            else:
+                for i, (text, _data, tip) in enumerate(options):
+                    if self.session_combo.itemText(i) != text:
+                        self.session_combo.setItemText(i, text)
+                    if self.session_combo.itemData(i, Qt.ToolTipRole) != tip:
+                        self.session_combo.setItemData(i, tip, Qt.ToolTipRole)
+            target = -1 if self._selected_session is None else self._selected_session
+            index = self.session_combo.findData(target)
+            self.session_combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self.session_combo.blockSignals(False)
+        self.session_combo.setEnabled(has_choice)
+        self.session_combo.setToolTip(
+            _SESSION_TOOLTIP if has_choice else _SESSION_DISABLED_TOOLTIP
+        )
+
     def set_report(self, report: DatasetReport) -> None:
         """Installe le rapport complet (ancre l'origine locale du dataset)."""
         self._photos_by_path = {p.relative_path: p for p in report.photos}
-        self._base_projection = project_photos(report.photos)
+        precomputed = get_precompute(report)
+        self._base_projection = (
+            precomputed.base_projection
+            if precomputed is not None
+            else project_photos(report.photos)
+        )
         self._severities = self._extract_severities(report)
+        self._rebuild_base_sessions(report.photos)
+        self._selected_session = None
+        self._last_external_selection = None
         self.set_source_path(report.source_path)
         if self._proxy is not None:
             self.sync_from_proxy(preserve_view=False)
         else:
-            self._visible_photos = report.photos
-            self._projection = self._base_projection
-            self._sync_outlier_toggle()
-            self._rebuild_scene(preserve_view=False)
+            self._proxy_photos = tuple(report.photos)
+            self._proxy_point_paths = frozenset(self._base_projection.points_by_path)
+            self._apply_session_filter(reset_view=True)
+            self._refresh_session_controls()
 
     def set_data(
         self,
@@ -990,17 +1372,26 @@ class PhotoGpsMapView(QWidget):
         source_path: Path | None = None,
         preserve_view: bool = False,
     ) -> None:
-        """Alimentation directe (pratique en utilisation autonome / tests)."""
-        self._photos_by_path = {p.relative_path: p for p in photos}
-        self._visible_photos = tuple(photos)
+        """Alimentation directe (pratique en utilisation autonome / tests).
+
+        Avec ``preserve_view=True``, la session isolée est conservée si elle
+        contient encore un point projeté (sinon repli sur « Toutes »).
+        """
+        photos_tuple = tuple(photos)
+        self._photos_by_path = {p.relative_path: p for p in photos_tuple}
         self._statuses = dict(statuses) if statuses is not None else {}
         self._severities = dict(severities) if severities is not None else {}
         if source_path is not None:
             self.set_source_path(source_path)
-        self._base_projection = project_photos(self._visible_photos)
-        self._projection = self._base_projection
-        self._sync_outlier_toggle()
-        self._rebuild_scene(preserve_view=preserve_view)
+        self._base_projection = project_photos(photos_tuple)
+        self._rebuild_base_sessions(photos_tuple)
+        self._proxy_photos = photos_tuple
+        self._proxy_point_paths = frozenset(self._base_projection.points_by_path)
+        if not preserve_view:
+            self._selected_session = None
+            self._last_external_selection = None
+        self._apply_session_filter(reset_view=not preserve_view)
+        self._refresh_session_controls()
 
     def sync_from_proxy(self, *, preserve_view: bool = True) -> None:
         """Filtre la projection selon les lignes visibles dans ``self._proxy``."""
@@ -1028,21 +1419,25 @@ class PhotoGpsMapView(QWidget):
                 if code:
                     statuses[rel_path] = PhotoStatus(code)
 
-        self._visible_photos = tuple(filtered_photos)
+        self._proxy_photos = tuple(filtered_photos)
         self._statuses = statuses
-        self._projection = filter_projection(self._base_projection, filtered_photos)
-        self._sync_outlier_toggle()
-        self._rebuild_scene(preserve_view=preserve_view)
+        self._proxy_point_paths = frozenset(
+            photo.relative_path
+            for photo in self._proxy_photos
+            if photo.relative_path in self._base_projection.points_by_path
+        )
+        self._apply_session_filter(reset_view=not preserve_view)
+        self._refresh_session_controls()
 
     def sync_statuses_from_model(self) -> None:
         """Rafraîchit uniquement les statuts après modification sans recalculer ENU."""
-        if self._proxy is None or not self._visible_photos:
+        if self._proxy is None or not self._proxy_photos:
             return
         source_model = self._proxy.sourceModel()
         if source_model is None or not hasattr(source_model, "status_code"):
             return
         statuses: dict[str, PhotoStatus] = {}
-        for photo in self._visible_photos:
+        for photo in self._proxy_photos:
             code = source_model.status_code(photo.relative_path)
             if code:
                 statuses[photo.relative_path] = PhotoStatus(code)
@@ -1071,9 +1466,20 @@ class PhotoGpsMapView(QWidget):
         self.canvas.fit_view()
 
     def select_path(self, relative_path: str) -> bool:
-        """Sélectionne et centre la photographie si elle possède des coordonnées GPS."""
-        if relative_path not in self._projection.points_by_path:
+        """Sélectionne et centre la photographie si elle possède des coordonnées GPS.
+
+        Si une session est isolée et ne contient pas la photographie, bascule
+        vers sa session (ou sur « Toutes » pour une photographie sans date ou
+        à date suspecte) avant de la sélectionner et de la centrer.
+        """
+        if relative_path not in self._proxy_point_paths:
             return False
+        if self._selected_session is not None:
+            target_session = self._session_index_by_path.get(relative_path)
+            if target_session != self._selected_session:
+                self._selected_session = target_session
+                self._apply_session_filter(reset_view=True)
+                self._refresh_session_controls()
         if (
             self.hide_rejected_checkbox.isChecked()
             and self._statuses.get(relative_path) == PhotoStatus.REJECTED
@@ -1087,27 +1493,34 @@ class PhotoGpsMapView(QWidget):
         self, paths: Sequence[str], *, center: bool = False
     ) -> None:
         """Applique une sélection externe silencieuse (sous-ensemble projeté)."""
+        self._last_external_selection = tuple(paths)
         self.canvas.select_paths(paths, center=center)
 
     def selected_paths(self) -> list[str]:
         return self.canvas.selected_paths()
 
     def clear_selection(self) -> None:
+        self._last_external_selection = None
         self.canvas.select_paths(())
 
     def clear(self) -> None:
         self._photos_by_path.clear()
+        self._proxy_photos = ()
         self._visible_photos = ()
+        self._proxy_point_paths = frozenset()
         self._statuses.clear()
         self._severities.clear()
         self._source_path = None
+        self._base_sessions = ()
+        self._base_sessions_mixed = False
+        self._session_index_by_path.clear()
+        self._selected_session = None
+        self._last_external_selection = None
         self._base_projection = project_photos(())
-        self._projection = self._base_projection
         self.dataset_label.setText("")
-        self.include_outliers_checkbox.setChecked(False)
-        self.include_outliers_checkbox.setEnabled(False)
         self.canvas.select_paths(())
-        self._rebuild_scene(preserve_view=False)
+        self._apply_session_filter(reset_view=True)
+        self._refresh_session_controls()
 
     # -------------------------------------------------------- Couleurs & légende
     @staticmethod
@@ -1129,15 +1542,77 @@ class PhotoGpsMapView(QWidget):
         if not has_outliers:
             self.include_outliers_checkbox.setChecked(False)
 
-    def _rebuild_scene(self, *, preserve_view: bool) -> None:
-        mode = self.color_combo.currentText()
-        palette = self.palette_combo.currentText()
-        self.palette_combo.setEnabled(
-            mode in ("Altitude", "Chronologie", "Appareil", "Focale")
+    def _build_order_ranks(self, label_mode: str) -> tuple[dict[str, int], bool]:
+        """Classement 1-based des photographies datées de la scène affichée.
+
+        Ne retient que les photographies rattachées à une session valide (mêmes
+        exclusions que ``split_time_sessions()`` : sans date et dates suspectes
+        hors classement). Si la scène mêle dates sans fuseau et offset-aware,
+        aucun ordre global n'est inventé : retourne ``({}, True)``.
+        """
+        if label_mode != "Ordre":
+            return {}, False
+        entries: list[tuple[datetime, str]] = []
+        has_naive = False
+        has_aware = False
+        for point in self._projection.points:
+            if point.relative_path not in self._session_index_by_path:
+                continue
+            photo = self._photos_by_path.get(point.relative_path)
+            if photo is None or photo.datetime_original is None:
+                continue
+            refined = refine_with_subsec(photo.datetime_original, photo.subsec)
+            if is_naive_datetime(refined):
+                has_naive = True
+            else:
+                has_aware = True
+            entries.append((refined, point.relative_path))
+        if has_naive and has_aware:
+            return {}, True
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return (
+            {path: rank for rank, (_moment, path) in enumerate(entries, start=1)},
+            False,
         )
 
+    def _build_labels(
+        self, label_mode: str, order_ranks: Mapping[str, int]
+    ) -> dict[str, str]:
+        if label_mode == _DEFAULT_LABEL_MODE:
+            return {}
+        labels: dict[str, str] = {}
+        for point in self._projection.points:
+            path = point.relative_path
+            if label_mode == "Ordre":
+                rank = order_ranks.get(path)
+                text = str(rank) if rank is not None else ""
+            elif label_mode == "Fichier":
+                text = point.filename
+            elif label_mode == "Altitude":
+                text = _format_altitude_label(point.altitude_m)
+            elif label_mode == "Heure":
+                photo = self._photos_by_path.get(path)
+                text = _format_time_label(
+                    photo.datetime_original if photo is not None else None
+                )
+            else:
+                text = ""
+            if text:
+                labels[path] = text
+        return labels
+
+    def _rebuild_scene(self, *, preserve_view: bool) -> None:
+        mode = self.color_combo.currentData()
+        if not isinstance(mode, str):
+            mode = _DEFAULT_COLOR_MODE
+        label_mode = self.label_combo.currentData()
+        if not isinstance(label_mode, str):
+            label_mode = _DEFAULT_LABEL_MODE
+        order_ranks, order_suppressed = self._build_order_ranks(label_mode)
+        labels = self._build_labels(label_mode, order_ranks)
+
         chrono_ranks = self._build_chronology_ranks()
-        categories = self._build_category_colors(mode, palette)
+        categories = self._build_category_colors(mode)
 
         nodes: list[_RenderedNode] = []
         for pt in self._projection.points:
@@ -1149,7 +1624,6 @@ class PhotoGpsMapView(QWidget):
             rank = chrono_ranks.get(pt.relative_path)
             color = self._color_for_point(
                 mode=mode,
-                palette=palette,
                 point=pt,
                 photo=photo,
                 status=status,
@@ -1165,13 +1639,16 @@ class PhotoGpsMapView(QWidget):
                     status=status,
                     severity=severity,
                     color=color,
+                    label=labels.get(pt.relative_path, ""),
+                    order_rank=order_ranks.get(pt.relative_path),
                 )
             )
 
+        self.canvas.set_label_mode(label_mode)
         self.canvas.set_scene(
             self._projection, tuple(nodes), preserve_view=preserve_view
         )
-        self._update_footer(mode, categories)
+        self._update_footer(mode, categories, order_suppressed=order_suppressed)
 
     def _build_chronology_ranks(self) -> dict[str, int]:
         ranks: dict[str, int] = {}
@@ -1183,7 +1660,8 @@ class PhotoGpsMapView(QWidget):
                     idx += 1
         return ranks
 
-    def _build_category_colors(self, mode: str, palette: str) -> dict[str, QColor]:
+    def _build_category_colors(self, mode: str) -> dict[str, QColor]:
+        self._category_labels = {}
         if mode not in ("Appareil", "Focale"):
             return {}
         keys: list[str] = []
@@ -1195,13 +1673,18 @@ class PhotoGpsMapView(QWidget):
             if key not in seen:
                 seen.add(key)
                 keys.append(key)
+                self._category_labels[key] = (
+                    (photo.camera_label or "Aucun appareil")
+                    if mode == "Appareil"
+                    else key
+                )
         keys.sort()
         total = max(len(keys) - 1, 1)
         return {
             key: (
                 QColor(_MUTED_HEX)
                 if key in ("Aucun appareil", "Non renseignée")
-                else _interpolate_palette(palette, idx / total)
+                else _interpolate_palette(_COLOR_PALETTE, idx / total)
             )
             for idx, key in enumerate(keys)
         }
@@ -1209,7 +1692,8 @@ class PhotoGpsMapView(QWidget):
     @staticmethod
     def _category_key(mode: str, photo: PhotoRecord) -> str:
         if mode == "Appareil":
-            return photo.camera_label or "Aucun appareil"
+            label = photo.camera_label
+            return normalize_text_key(label) if label else "Aucun appareil"
         if photo.focal_length_mm is None:
             return "Non renseignée"
         return f"{photo.focal_length_mm:.0f}\u00a0mm"
@@ -1218,7 +1702,6 @@ class PhotoGpsMapView(QWidget):
         self,
         *,
         mode: str,
-        palette: str,
         point: ProjectedPoint,
         photo: PhotoRecord,
         status: PhotoStatus,
@@ -1239,19 +1722,25 @@ class PhotoGpsMapView(QWidget):
             if point.altitude_m is None or min_a is None or max_a is None:
                 return QColor(_MUTED_HEX)
             if math.isclose(max_a, min_a):
-                return _interpolate_palette(palette, 0.5)
+                return _interpolate_palette(_COLOR_PALETTE, 0.5)
             return _interpolate_palette(
-                palette, (point.altitude_m - min_a) / (max_a - min_a)
+                _COLOR_PALETTE, (point.altitude_m - min_a) / (max_a - min_a)
             )
         if mode == "Chronologie":
             if chrono_rank is None or chrono_total <= 1:
                 return QColor(_MUTED_HEX)
-            return _interpolate_palette(palette, chrono_rank / (chrono_total - 1))
+            return _interpolate_palette(
+                _COLOR_PALETTE, chrono_rank / (chrono_total - 1)
+            )
         key = self._category_key(mode, photo)
         return categories.get(key, QColor(_MUTED_HEX))
 
     def _update_footer(
-        self, mode: str, categories: Mapping[str, QColor]
+        self,
+        mode: str,
+        categories: Mapping[str, QColor],
+        *,
+        order_suppressed: bool = False,
     ) -> None:
         proj = self._projection
         if not proj.has_points:
@@ -1261,19 +1750,30 @@ class PhotoGpsMapView(QWidget):
             self.legend_label.setText("")
             return
 
-        parts = [
-            f"{proj.plotted_count} / {proj.total_photos} photos GPS",
-            (
-                f"emprise {format_distance_fr(proj.cluster_span_east_m)} × "
-                f"{format_distance_fr(proj.cluster_span_north_m)}"
-            ),
-        ]
+        parts: list[str] = []
+        if self._selected_session is not None:
+            prefix = f"Session {self._selected_session + 1}"
+            if self._base_sessions_mixed:
+                base = self._base_sessions[self._selected_session].base
+                prefix += " (sans fuseau)" if base == NAIVE_BASE else " (avec fuseau)"
+            parts.append(prefix)
+        parts.extend(
+            [
+                f"{proj.plotted_count} / {proj.total_photos} photos GPS",
+                (
+                    f"emprise {format_distance_fr(proj.cluster_span_east_m)} × "
+                    f"{format_distance_fr(proj.cluster_span_north_m)}"
+                ),
+            ]
+        )
         if proj.min_altitude_m is not None and proj.max_altitude_m is not None:
             parts.append(
                 f"alt. {proj.min_altitude_m:.1f}–{proj.max_altitude_m:.1f}\u00a0m"
             )
         if proj.outlier_count > 0:
             parts.append(f"{proj.outlier_count} point(s) éloigné(s)")
+        if order_suppressed:
+            parts.append("ordre masqué (fuseaux mixtes)")
         self.stats_label.setText(" · ".join(parts))
 
         if mode == "Statut":
@@ -1289,14 +1789,13 @@ class PhotoGpsMapView(QWidget):
             ] + [("#22c55e", "Aucun signalement")]
         elif mode in ("Appareil", "Focale"):
             chips = [
-                (col.name(), label)
-                for label, col in list(categories.items())[:5]
+                (col.name(), self._category_labels.get(key, key))
+                for key, col in list(categories.items())[:5]
             ]
         else:
-            pal = self.palette_combo.currentText()
             chips = [
-                (_interpolate_palette(pal, 0.0).name(), "Début / bas"),
-                (_interpolate_palette(pal, 1.0).name(), "Fin / haut"),
+                (_interpolate_palette(_COLOR_PALETTE, 0.0).name(), "Début / bas"),
+                (_interpolate_palette(_COLOR_PALETTE, 1.0).name(), "Fin / haut"),
             ]
         self.legend_label.setText(
             " &nbsp; ".join(

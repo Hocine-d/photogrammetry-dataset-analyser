@@ -31,6 +31,11 @@ def test_labels_fall_back_to_identifier() -> None:
     assert rule_label("future_rule") == "future_rule"
 
 
+def test_flash_fired_is_a_photo_rule_with_french_label() -> None:
+    assert rule_category("flash_fired") == RuleCategory.PHOTO
+    assert rule_label("flash_fired") == "Flash déclenché"
+
+
 def test_catalog_covers_every_registered_rule() -> None:
     rule_ids = {rule.rule_id for rule in all_rules()}
     assert rule_ids <= set(RULE_CATALOG)

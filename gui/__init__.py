@@ -79,7 +79,7 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabl
 }}
 QComboBox::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView {{
-    background: {CARD}; border: 1px solid {BORDER};
+    background: {CARD}; border: 1px solid {BORDER}; border-radius: 0px;
     selection-background-color: {ACCENT}; selection-color: #ffffff;
 }}
 

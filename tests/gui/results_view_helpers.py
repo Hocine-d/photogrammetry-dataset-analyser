@@ -13,6 +13,23 @@ from core.models import GpsData, GpsState, ReadResult
 from tests.factories import make_photo
 
 
+def column_position(model, key: str) -> int:
+    """Position courante de la colonne sémantique ``key`` (jamais un rang en dur).
+
+    Accepte un ``PhotoTableModel`` ou un ``PhotoFilterProxy`` (les colonnes du
+    proxy sont celles de son modèle source).
+    """
+    source_fn = getattr(model, "sourceModel", None)
+    if callable(source_fn):
+        source = source_fn()
+        if source is not None:
+            model = source
+    lookup = getattr(model, "column_index", None)
+    position = lookup(key) if callable(lookup) else None
+    assert position is not None, f"Colonne absente de la déclaration : {key!r}"
+    return int(position)
+
+
 def photo_a():
     return make_photo(
         "a.jpg",

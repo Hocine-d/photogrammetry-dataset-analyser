@@ -6,7 +6,10 @@ Couche présentation : le domaine conserve ``kept`` et ``to_review`` distincts
 est la seule source de vérité du wording affiché (tableau, galerie, frise,
 filtre). La frise temporelle est définie dans ``gui/timeline_view.py``.
 
-La colonne « Rejeter » du tableau utilise un délégué dédié
+L'ordre, les libellés, les largeurs, le rendu et le tri des colonnes du
+tableau sont déclarés par ``COLUMNS`` (``TableColumn``) ; tous les accès et
+réglages du tableau référencent une colonne par sa clé sémantique, jamais par
+sa position. La colonne « Rejeter » du tableau utilise un délégué dédié
 (``RejectColumnDelegate``). La galerie propose un menu contextuel (clic droit) ;
 après une préparation, elle résout les vignettes via une table de
 correspondance « clé d'analyse → emplacement courant » sans jamais muter le
@@ -19,7 +22,8 @@ cache LRU des vignettes dans la galerie.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from html import escape as html_escape
 from pathlib import Path, PureWindowsPath
 from urllib.parse import quote, unquote
@@ -88,6 +92,7 @@ from core.time_range import format_time_range
 from gui import CONTEXT_MENU_QSS
 from gui.gps_projection import is_valid_lat_lon
 from gui.photo_detail import SEVERITY_COLORS
+from gui.report_precompute import get_precompute
 from gui.ui_helpers import IdleTextComboBox
 from gui.workflow_state import (
     LOCK_REASON_DUPLICATES,
@@ -95,6 +100,7 @@ from gui.workflow_state import (
     lock_reason_tooltip,
     model_lock_reason,
 )
+from rules.base_rule import normalize_text_key
 from rules.catalog import (
     RuleCategory,
     ordered_rule_ids,
@@ -110,10 +116,284 @@ from rules.profile import (
     has_summary_metadata,
 )
 
-COLUMNS: tuple[str, ...] = (
-    "Rejeter", "Fichier", "Date et heure", "Dimensions", "Orientation", "Appareil",
-    "Focale", "Ouverture", "ISO", "Vitesse", "GPS", "Format", "Statut", "Niveau",
+
+@dataclass(frozen=True, slots=True)
+class TableColumn:
+    """Déclaration d'une colonne du tableau des résultats de l'étape 2.
+
+    ``key`` est l'identité sémantique de la colonne (jamais sa position) ;
+    ``label`` est son en-tête affiché. ``display`` produit le texte d'une
+    cellule à partir du modèle, de l'enregistrement et du code de statut.
+    ``sort_key`` fournit la clé de tri de la colonne ; sans elle, le tri est
+    un tri texte insensible à la casse sur le texte affiché. ``width`` est la
+    largeur initiale en pixels (``None`` = largeur Qt par défaut) et
+    ``initial_sort`` marque la colonne du tri initial croissant.
+    """
+
+    key: str
+    label: str
+    width: int | None = None
+    initial_sort: bool = False
+    display: Callable[[PhotoTableModel, PhotoRecord, str], str] | None = None
+    sort_key: Callable[[PhotoTableModel, PhotoRecord, int], object] | None = None
+
+
+def _display_reject(_model: PhotoTableModel, _record: PhotoRecord, _status: str) -> str:
+    return ""
+
+
+def _display_file(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return record.relative_path
+
+
+def _display_datetime(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    # Date de prise de vue telle qu'enregistrée (heure murale, décalage non
+    # appliqué) : AAAA-MM-JJ HH:MM:SS permet le tri texte.
+    return (
+        record.datetime_original.strftime("%Y-%m-%d %H:%M:%S")
+        if record.datetime_original else "\u2014"
+    )
+
+
+def _display_dimensions(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    if record.width_effective is not None and record.height_effective is not None:
+        return f"{record.width_effective}×{record.height_effective}"
+    return "—"
+
+
+def _display_orientation(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return ORIENTATION_LABELS.get(record.orientation.value if record.orientation else "", "—")
+
+
+def _display_camera(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return record.camera_label or "—"
+
+
+def _display_focal(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return f"{fr_number(record.focal_length_mm, 1)} mm" if record.focal_length_mm else "—"
+
+
+def _display_aperture(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return f"f/{fr_number(record.aperture_f, 1)}" if record.aperture_f else "—"
+
+
+def _display_iso(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return str(record.iso) if record.iso is not None else "—"
+
+
+def _display_shutter(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return fr_shutter(record.exposure_time_s) if record.exposure_time_s else "—"
+
+
+def _display_gps(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return "Oui" if record.has_gps else "Non"
+
+
+def _display_format(_model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    return record.format or "—"
+
+
+def _display_status(_model: PhotoTableModel, _record: PhotoRecord, status: str) -> str:
+    return display_status_label(status)
+
+
+def _display_severity(model: PhotoTableModel, record: PhotoRecord, _status: str) -> str:
+    if not model.findings_for_path(record.relative_path):
+        return "\u2014"
+    severity = model.severity_for_path(record.relative_path)
+    return SEVERITY_LABELS.get(severity, severity)
+
+
+def _numeric_sort_value(value) -> float:
+    return float(value) if value is not None else float("-inf")
+
+
+def _sort_reject(model: PhotoTableModel, record: PhotoRecord, row: int) -> object:
+    status_code = getattr(model, "status_code", None)
+    if callable(status_code):
+        return status_code(record.relative_path) == PhotoStatus.REJECTED.value
+    column = _model_column_index(model, "reject")
+    if column is None:
+        return False
+    return _is_checked(model.data(model.index(row, column), Qt.CheckStateRole))
+
+
+def _sort_file(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return record.relative_path.casefold()
+
+
+def _sort_datetime(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return (
+        record.datetime_original.strftime("%Y-%m-%d %H:%M:%S")
+        if record.datetime_original else "\u2014"
+    )
+
+
+def _sort_dimensions(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return _numeric_sort_value(
+        (record.width_effective or 0) * (record.height_effective or 0)
+    )
+
+
+def _sort_focal(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return _numeric_sort_value(record.focal_length_mm)
+
+
+def _sort_aperture(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return _numeric_sort_value(record.aperture_f)
+
+
+def _sort_iso(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return _numeric_sort_value(record.iso)
+
+
+def _sort_shutter(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return _numeric_sort_value(record.exposure_time_s)
+
+
+def _sort_camera(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return (record.camera_label or "—").casefold()
+
+
+def _sort_gps(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return "oui" if record.has_gps else "non"
+
+
+def _sort_format(_model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    return (record.format or "—").casefold()
+
+
+def _sort_severity(model: PhotoTableModel, record: PhotoRecord, _row: int) -> object:
+    rules = (
+        model.findings_for_path(record.relative_path)
+        if hasattr(model, "findings_for_path")
+        else model._findings_by_photo.get(record.relative_path, ())
+    )
+    if not rules:
+        return len(SEVERITY_ORDER)
+    severity = (
+        model.severity_for_path(record.relative_path)
+        if hasattr(model, "severity_for_path")
+        else model._severity_by_photo.get(record.relative_path)
+    )
+    return _SEVERITY_RANK.get(severity, len(SEVERITY_ORDER))
+
+
+#: Déclaration centrale du tableau de l'étape 2 : ordre visible, libellés,
+#: largeurs initiales, rendu des cellules, tri et colonne du tri initial.
+#: Tous les accès et réglages du tableau se rattachent à ``key``, jamais à
+#: une position numérique.
+COLUMNS: tuple[TableColumn, ...] = (
+    TableColumn(
+        "reject", "Rejeter", width=60,
+        display=_display_reject, sort_key=_sort_reject,
+    ),
+    TableColumn(
+        "file", "Fichier", width=190, initial_sort=True,
+        display=_display_file, sort_key=_sort_file,
+    ),
+    TableColumn(
+        "datetime", "Date et heure", width=150,
+        display=_display_datetime, sort_key=_sort_datetime,
+    ),
+    TableColumn(
+        "dimensions", "Dimensions",
+        display=_display_dimensions, sort_key=_sort_dimensions,
+    ),
+    TableColumn("orientation", "Orientation", display=_display_orientation),
+    TableColumn("camera", "Appareil", display=_display_camera, sort_key=_sort_camera),
+    TableColumn("focal", "Focale", display=_display_focal, sort_key=_sort_focal),
+    TableColumn("aperture", "Ouverture", display=_display_aperture, sort_key=_sort_aperture),
+    TableColumn("iso", "ISO", display=_display_iso, sort_key=_sort_iso),
+    TableColumn("shutter", "Vitesse", display=_display_shutter, sort_key=_sort_shutter),
+    TableColumn("gps", "GPS", display=_display_gps, sort_key=_sort_gps),
+    TableColumn("format", "Format", display=_display_format, sort_key=_sort_format),
+    TableColumn("status", "Statut", display=_display_status),
+    TableColumn(
+        "severity", "Niveau",
+        display=_display_severity, sort_key=_sort_severity,
+    ),
 )
+
+
+def _declared_column_index(
+    key: str, columns: tuple[TableColumn, ...] | None = None
+) -> int | None:
+    for index, column in enumerate(COLUMNS if columns is None else columns):
+        if column.key == key:
+            return index
+    return None
+
+
+def _declared_column_spec(
+    column: int, columns: tuple[TableColumn, ...] | None = None
+) -> TableColumn | None:
+    declared = COLUMNS if columns is None else columns
+    if 0 <= column < len(declared):
+        return declared[column]
+    return None
+
+
+def _source_model(model):
+    """Modèle source derrière un proxy Qt, ou ``model`` lui-même."""
+    source_model_fn = getattr(model, "sourceModel", None)
+    if callable(source_model_fn):
+        source = source_model_fn()
+        if source is not None:
+            return source
+    return model
+
+
+def _model_column_index(model, key: str) -> int | None:
+    """Position courante de la colonne sémantique ``key`` dans ``model``."""
+    source = _source_model(model)
+    lookup = getattr(source, "column_index", None)
+    if callable(lookup):
+        return lookup(key)
+    return _declared_column_index(key)
+
+
+def _model_column_spec(model, column: int) -> TableColumn | None:
+    source = _source_model(model)
+    lookup = getattr(source, "column_spec", None)
+    if callable(lookup):
+        return lookup(column)
+    return _declared_column_spec(column)
+
+
+def _model_column_key(model, column: int) -> str | None:
+    source = _source_model(model)
+    lookup = getattr(source, "column_key", None)
+    if callable(lookup):
+        return lookup(column)
+    spec = _declared_column_spec(column)
+    return spec.key if spec is not None else None
+
+
+def _index_column_key(index: QModelIndex) -> str | None:
+    """Clé sémantique de la colonne d'un index de modèle ou de proxy."""
+    if not index.isValid():
+        return None
+    model = index.model()
+    if model is None:
+        return None
+    map_to_source = getattr(model, "mapToSource", None)
+    source_model_fn = getattr(model, "sourceModel", None)
+    if callable(map_to_source) and callable(source_model_fn):
+        source_model = source_model_fn()
+        if source_model is not None:
+            source_index = map_to_source(index)
+            if source_index.isValid():
+                return _model_column_key(source_model, source_index.column())
+    return _model_column_key(model, index.column())
+
+
+def _sibling_display_text(index: QModelIndex, key: str) -> str:
+    """Texte affiché de la colonne sémantique ``key`` sur la ligne de ``index``."""
+    column = _model_column_index(index.model(), key)
+    if column is None:
+        return ""
+    return index.sibling(index.row(), column).data(Qt.DisplayRole) or ""
 
 
 def _is_checked(value) -> bool:
@@ -176,6 +456,12 @@ class PhotoTableModel(QAbstractTableModel):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._columns = tuple(COLUMNS)
+        self._column_index_by_key = {
+            column.key: index for index, column in enumerate(self._columns)
+        }
+        if len(self._column_index_by_key) != len(self._columns):
+            raise ValueError("Clés de colonnes dupliquées dans la déclaration COLUMNS")
         self._records: list[PhotoRecord] = []
         self._status_codes: dict[str, str] = {}
         self._findings_by_photo: dict[str, list[str]] = {}
@@ -278,6 +564,38 @@ class PhotoTableModel(QAbstractTableModel):
         """Code de sévérité le plus grave de ``relative_path``."""
         return self._severity_by_photo.get(relative_path, "information")
 
+    @property
+    def columns(self) -> tuple[TableColumn, ...]:
+        return self._columns
+
+    def column_index(self, key: str) -> int | None:
+        """Position courante de la colonne sémantique ``key`` (``None`` si absente)."""
+        return self._column_index_by_key.get(key)
+
+    def column_spec(self, column: int) -> TableColumn | None:
+        if 0 <= column < len(self._columns):
+            return self._columns[column]
+        return None
+
+    def column_key(self, column: int) -> str | None:
+        spec = self.column_spec(column)
+        return spec.key if spec is not None else None
+
+    def initial_sort_column(self) -> int | None:
+        """Position de la colonne marquée pour le tri initial, si elle existe."""
+        for index, column in enumerate(self._columns):
+            if column.initial_sort:
+                return index
+        return None
+
+    def row_index(self, row: int) -> QModelIndex:
+        """Index de ligne sur une colonne d'ancrage (indépendante du sens des colonnes)."""
+        return self.index(row, 0)
+
+    def _row_span(self, row: int) -> tuple[QModelIndex, QModelIndex]:
+        """Bornes d'une ligne complète pour ``dataChanged``."""
+        return self.row_index(row), self.index(row, max(0, len(self._columns) - 1))
+
     def status_code(self, relative_path: str) -> str:
         return self._status_codes.get(relative_path, PhotoStatus.TO_REVIEW.value)
 
@@ -298,7 +616,8 @@ class PhotoTableModel(QAbstractTableModel):
         if not self._assignable_status(code):
             return
         self._status_codes[relative_path] = code
-        self.dataChanged.emit(self.index(row, 0), self.index(row, len(COLUMNS) - 1))
+        first, last = self._row_span(row)
+        self.dataChanged.emit(first, last)
 
     def set_status_codes(self, codes: Mapping[str, str]) -> None:
         """Mise à jour groupée : un seul dataChanged pour tout le lot.
@@ -317,9 +636,9 @@ class PhotoTableModel(QAbstractTableModel):
             self._status_codes[path] = code
             rows.append(row)
         if rows:
-            self.dataChanged.emit(
-                self.index(min(rows), 0), self.index(max(rows), len(COLUMNS) - 1)
-            )
+            first, _ = self._row_span(min(rows))
+            _, last = self._row_span(max(rows))
+            self.dataChanged.emit(first, last)
 
     def paths(self) -> list[str]:
         return [record.relative_path for record in self._records]
@@ -333,21 +652,23 @@ class PhotoTableModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self._records)
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: B008 - API Qt
-        return len(COLUMNS)
+        return len(self._columns)
 
     def headerData(self, section: int, orientation, role: int = Qt.DisplayRole):
-        if orientation == Qt.Horizontal and 0 <= section < len(COLUMNS):
-            if _role_value(role) == _role_value(Qt.TextAlignmentRole):
-                return Qt.AlignCenter
-            if _role_value(role) == _role_value(Qt.DisplayRole):
-                return COLUMNS[section]
+        if orientation == Qt.Horizontal:
+            spec = self.column_spec(section)
+            if spec is not None:
+                if _role_value(role) == _role_value(Qt.TextAlignmentRole):
+                    return Qt.AlignCenter
+                if _role_value(role) == _role_value(Qt.DisplayRole):
+                    return spec.label
         return None
 
     def flags(self, index: QModelIndex):
         if not index.isValid() or not (0 <= index.row() < len(self._records)):
             return Qt.NoItemFlags
         base = Qt.ItemIsEnabled | Qt.ItemIsSelectable
-        if index.column() == 0:
+        if self.column_key(index.column()) == "reject":
             status = self._status_codes.get(self.relative_path(index.row()) or "", "")
             if status != PhotoStatus.UNUSABLE.value:
                 return base | Qt.ItemIsUserCheckable
@@ -356,7 +677,7 @@ class PhotoTableModel(QAbstractTableModel):
 
     def setData(self, index: QModelIndex, value, role: int = Qt.EditRole) -> bool:
         """Chemin unique tableau + galerie + menu contextuel de la galerie."""
-        if not index.isValid() or index.column() != 0:
+        if not index.isValid() or self.column_key(index.column()) != "reject":
             return False
         if not (0 <= index.row() < len(self._records)):
             return False
@@ -379,64 +700,30 @@ class PhotoTableModel(QAbstractTableModel):
             return None
         row = index.row()
         column = index.column()
-        if not (0 <= row < len(self._records)) or not (0 <= column < len(COLUMNS)):
+        if not (0 <= row < len(self._records)) or not (0 <= column < len(self._columns)):
             return None
         if _role_value(role) == _role_value(Qt.TextAlignmentRole):
             return Qt.AlignCenter
         record = self._records[row]
         status = self._status_codes.get(record.relative_path, PhotoStatus.TO_REVIEW.value)
-        if _role_value(role) == _role_value(Qt.CheckStateRole) and column == 0:
+        column_key = self.column_key(column)
+        if _role_value(role) == _role_value(Qt.CheckStateRole) and column_key == "reject":
             if status == PhotoStatus.UNUSABLE.value:
                 return None
             return Qt.Checked if status == PhotoStatus.REJECTED.value else Qt.Unchecked
         if _role_value(role) == _role_value(Qt.DisplayRole):
             return self._display(record, column, status)
-        if _role_value(role) == _role_value(Qt.UserRole) and column == 0:
+        if _role_value(role) == _role_value(Qt.UserRole) and column_key == "reject":
             return record.relative_path
-        if _role_value(role) == _role_value(Qt.ToolTipRole) and column == 13:
+        if _role_value(role) == _role_value(Qt.ToolTipRole) and column_key == "severity":
             return "; ".join(self._findings_by_photo.get(record.relative_path, []))
         return None
 
     def _display(self, record: PhotoRecord, column: int, status: str) -> str:
-        if column == 0:
+        spec = self.column_spec(column)
+        if spec is None or spec.display is None:
             return ""
-        if column == 1:
-            return record.relative_path
-        if column == 2:
-            # Date de prise de vue telle qu'enregistrée (heure murale, décalage
-            # non appliqué) : AAAA-MM-JJ HH:MM:SS permet le tri texte.
-            return (
-                record.datetime_original.strftime("%Y-%m-%d %H:%M:%S")
-                if record.datetime_original else "\u2014"
-            )
-        if column == 3:
-            if record.width_effective is not None and record.height_effective is not None:
-                return f"{record.width_effective}×{record.height_effective}"
-            return "—"
-        if column == 4:
-            return ORIENTATION_LABELS.get(record.orientation.value if record.orientation else "", "—")
-        if column == 5:
-            return record.camera_label or "—"
-        if column == 6:
-            return f"{fr_number(record.focal_length_mm, 1)} mm" if record.focal_length_mm else "—"
-        if column == 7:
-            return f"f/{fr_number(record.aperture_f, 1)}" if record.aperture_f else "—"
-        if column == 8:
-            return str(record.iso) if record.iso is not None else "—"
-        if column == 9:
-            return fr_shutter(record.exposure_time_s) if record.exposure_time_s else "—"
-        if column == 10:
-            return "Oui" if record.has_gps else "Non"
-        if column == 11:
-            return record.format or "—"
-        if column == 12:
-            return display_status_label(status)
-        if column == 13:
-            if not self._findings_by_photo.get(record.relative_path):
-                return "\u2014"
-            severity = self._severity_by_photo.get(record.relative_path, "information")
-            return SEVERITY_LABELS.get(severity, severity)
-        return ""
+        return spec.display(self, record, status)
 
 
 def _paint_disabled_checkbox(painter: QPainter, option, rect: QRect, checked: bool, radius: int) -> None:
@@ -452,7 +739,7 @@ def _paint_disabled_checkbox(painter: QPainter, option, rect: QRect, checked: bo
 
 
 class RejectColumnDelegate(QStyledItemDelegate):
-    """Délégué dédié à la colonne 0 du tableau : dessin + clic/clavier.
+    """Délégué dédié à la colonne « Rejeter » du tableau : dessin + clic/clavier.
 
     Indépendant du délégué natif Qt : la case est dessinée ici et toute la
     cellule est cliquable. La bascule passe par model.setData(CheckStateRole).
@@ -510,7 +797,7 @@ class RejectColumnDelegate(QStyledItemDelegate):
         painter.restore()
 
     def editorEvent(self, event, model, option, index: QModelIndex) -> bool:
-        if not index.isValid() or index.column() != 0:
+        if not index.isValid() or _index_column_key(index) != "reject":
             return False
         if not (index.flags() & Qt.ItemIsUserCheckable):
             return False
@@ -532,14 +819,13 @@ class PhotoFilterProxy(QSortFilterProxyModel):
     """Filtres par règle, niveau, groupe, attributs EXIF, statut,
     recherche et chemins masqués.
 
-    Tri numérique sur les colonnes numériques, état de rejet pour
-    « Rejeter », ordre de ``SEVERITY_ORDER`` pour « Niveau » (sans constat
-    en dernier), tri stable partout : à clé égale, départage par le chemin
-    relatif (unique) — l'ordre ne dépend jamais d'un rejet ou d'un filtre.
+    Le rendu et la clé de tri de chaque colonne proviennent de la déclaration
+    ``COLUMNS`` (tri numérique pour Dimensions, Focale, Ouverture, ISO et
+    Vitesse, état de rejet pour « Rejeter », ordre de ``SEVERITY_ORDER`` pour
+    « Niveau » sans constat en dernier). Tri stable partout : à clé égale,
+    départage par le chemin relatif (unique) — l'ordre ne dépend jamais d'un
+    rejet ou d'un filtre.
     """
-
-    # Dimensions, Focale, Ouverture, ISO, Vitesse
-    _NUMERIC_COLUMNS = {3, 6, 7, 8, 9}
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -564,6 +850,10 @@ class PhotoFilterProxy(QSortFilterProxyModel):
         #: (vue Doublons résolus), ``"prepared"`` (préparation terminée) ou
         #: ``"stale"`` (analyse obsolète).
         self.lock_reason: str | None = None
+
+    def row_index(self, row: int) -> QModelIndex:
+        """Index de ligne sur une colonne d'ancrage (indépendante du sens des colonnes)."""
+        return self.index(row, 0)
 
     @property
     def rejections_locked(self) -> bool:
@@ -648,8 +938,7 @@ class PhotoFilterProxy(QSortFilterProxyModel):
         base = super().flags(index)
         if (
             self.lock_reason is not None
-            and index.isValid()
-            and index.column() == 0
+            and _index_column_key(index) == "reject"
         ):
             return base & ~Qt.ItemIsUserCheckable
         return base
@@ -657,8 +946,7 @@ class PhotoFilterProxy(QSortFilterProxyModel):
     def setData(self, index: QModelIndex, value, role: int = Qt.EditRole) -> bool:
         if (
             self.lock_reason is not None
-            and index.isValid()
-            and index.column() == 0
+            and _index_column_key(index) == "reject"
             and _role_value(role) == _role_value(Qt.CheckStateRole)
         ):
             return False
@@ -667,61 +955,20 @@ class PhotoFilterProxy(QSortFilterProxyModel):
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
         if (
             self.lock_reason is not None
-            and index.isValid()
-            and index.column() == 0
+            and _index_column_key(index) == "reject"
             and _role_value(role) == _role_value(Qt.ToolTipRole)
         ):
             return lock_reason_tooltip(self.lock_reason)
         return super().data(index, role)
 
     def _sort_key(self, model, row: int, column: int):
-        """Clé de tri directe sans allocation d'index pour les colonnes principales."""
+        """Clé de tri directe issue de la déclaration sémantique de la colonne."""
         record = model.record(row)
         if record is None:
             return ""
-        if column in self._NUMERIC_COLUMNS:
-            if column == 3:
-                value = (record.width_effective or 0) * (record.height_effective or 0)
-            elif column == 6:
-                value = record.focal_length_mm
-            elif column == 7:
-                value = record.aperture_f
-            elif column == 8:
-                value = record.iso
-            else:
-                value = record.exposure_time_s
-            return float(value) if value is not None else float("-inf")
-        if column == 0:
-            if hasattr(model, "status_code"):
-                return model.status_code(record.relative_path) == PhotoStatus.REJECTED.value
-            return _is_checked(model.data(model.index(row, 0), Qt.CheckStateRole))
-        if column == 1:
-            return record.relative_path.casefold()
-        if column == 2:
-            return (
-                record.datetime_original.strftime("%Y-%m-%d %H:%M:%S")
-                if record.datetime_original else "\u2014"
-            )
-        if column == 5:
-            return (record.camera_label or "—").casefold()
-        if column == 10:
-            return "oui" if record.has_gps else "non"
-        if column == 11:
-            return (record.format or "—").casefold()
-        if column == 13:
-            rules = (
-                model.findings_for_path(record.relative_path)
-                if hasattr(model, "findings_for_path")
-                else model._findings_by_photo.get(record.relative_path, ())
-            )
-            if not rules:
-                return len(SEVERITY_ORDER)
-            severity = (
-                model.severity_for_path(record.relative_path)
-                if hasattr(model, "severity_for_path")
-                else model._severity_by_photo.get(record.relative_path)
-            )
-            return _SEVERITY_RANK.get(severity, len(SEVERITY_ORDER))
+        spec = _model_column_spec(model, column)
+        if spec is not None and spec.sort_key is not None:
+            return spec.sort_key(model, record, row)
         text = model.data(model.index(row, column), Qt.DisplayRole) or ""
         return str(text).casefold()
 
@@ -770,8 +1017,10 @@ class PhotoFilterProxy(QSortFilterProxyModel):
             kind, key = self.group_filter
             if group_key(record, kind, self.focal_rounding_mm) != key:
                 return False
-        if self.camera_filter and (record.camera_label or "—") != self.camera_filter:
-            return False
+        if self.camera_filter:
+            camera_key = normalize_text_key(record.camera_label or "—")
+            if camera_key != normalize_text_key(self.camera_filter):
+                return False
         if self.focal_filter:
             focal = f"{fr_number(record.focal_length_mm, 1)} mm" if record.focal_length_mm else "—"
             if focal != self.focal_filter:
@@ -1017,7 +1266,12 @@ class DashboardWidget(QWidget):
         rounding = report.analysis_config.get("analysis", {}).get(
             "focal_group_rounding_mm", DEFAULT_FOCAL_ROUNDING_MM
         )
-        groups = build_groups(report.photos, rounding)
+        precomputed = get_precompute(report)
+        groups = (
+            precomputed.groups_all
+            if precomputed is not None and precomputed.photo_count == len(report.photos)
+            else build_groups(report.photos, rounding)
+        )
         format_groups = groups["format"]
         format_entries = [
             (group.label, group.count)
@@ -1246,7 +1500,15 @@ class FilterBar(QWidget):
 
         self._refill_rules(findings, hidden_paths, duplicate_resolved)
         refill(self.severity, reversed(SEVERITY_ORDER), dict(SEVERITY_LABELS), sort=False)
-        camera_values = {r.camera_label for r in records if r.camera_label}
+        # Un seul choix par appareil : la clé normalisée fusionne les variantes
+        # de casse et le libellé affiché est celui de la première photo.
+        camera_labels: dict[str, str] = {}
+        for r in records:
+            if r.camera_label:
+                camera_labels.setdefault(
+                    normalize_text_key(r.camera_label), r.camera_label
+                )
+        camera_values = set(camera_labels.values())
         if any(not r.camera_label for r in records):
             camera_values.add("—")
         refill(self.camera, camera_values, {"—": "Aucun appareil"})
@@ -1384,8 +1646,8 @@ class _PhotoCardDelegate(QStyledItemDelegate):
         painter.setBrush(QColor("#232833" if selected else "#1d2027"))
         painter.drawRoundedRect(rect, 10, 10)
         thumb_rect = QRect(rect.left() + 10, rect.top() + 10, rect.width() - 20, self.THUMB_HEIGHT)
-        relative_path = index.sibling(index.row(), 1).data(Qt.DisplayRole) or ""
-        fmt = index.sibling(index.row(), 11).data(Qt.DisplayRole) or ""
+        relative_path = _sibling_display_text(index, "file")
+        fmt = _sibling_display_text(index, "format")
         pixmap = self._gallery.thumbnail(relative_path)
         clip = QPainterPath()
         clip.addRoundedRect(QRectF(thumb_rect), 8, 8)
@@ -1439,8 +1701,8 @@ class _PhotoCardDelegate(QStyledItemDelegate):
         painter.setFont(option.font)
         elided = option.fontMetrics.elidedText(relative_path, Qt.ElideMiddle, name_rect.width())
         painter.drawText(name_rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
-        status_label = index.sibling(index.row(), 12).data(Qt.DisplayRole) or ""
-        severity_label = index.sibling(index.row(), 13).data(Qt.DisplayRole) or ""
+        status_label = _sibling_display_text(index, "status")
+        severity_label = _sibling_display_text(index, "severity")
         badge_y = name_rect.bottom() + 4
         x = rect.left() + 10
         small = QFont(option.font)
@@ -1529,6 +1791,11 @@ class PhotoGalleryView(QListView):
 
     def setModel(self, model) -> None:
         super().setModel(model)
+        reject_column = _model_column_index(model, "reject") if model is not None else None
+        if reject_column is not None:
+            # Chaque carte est l'index de la colonne « Rejeter » : flags et
+            # CheckStateRole portent l'état de rejet de la photo.
+            self.setModelColumn(reject_column)
         selection = self.selectionModel()
         if selection is not None:
             selection.selectionChanged.connect(self._on_selection_changed)
@@ -1538,7 +1805,9 @@ class PhotoGalleryView(QListView):
 
     @staticmethod
     def _path_of_index(index: QModelIndex) -> str:
-        return index.sibling(index.row(), 1).data(Qt.DisplayRole) or ""
+        if not index.isValid():
+            return ""
+        return _sibling_display_text(index, "file")
 
     @staticmethod
     def _status_code_for_index(index: QModelIndex, model) -> str:
@@ -1956,7 +2225,7 @@ class PhotoTableView(QTableView):
         if selection is None or self.model() is None:
             return []
         paths: list[str] = []
-        for index in selection.selectedRows(0):
+        for index in selection.selectedRows():
             path = PhotoGalleryView._path_of_index(index)
             if path:
                 paths.append(path)
@@ -2035,22 +2304,24 @@ class PhotoTableView(QTableView):
         selection = self.selectionModel()
         selected_rows: set[int] = set()
         if selection is not None:
-            selected_rows = {idx.row() for idx in selection.selectedRows(0)}
+            selected_rows = {idx.row() for idx in selection.selectedRows()}
+            # Passer par la colonne « Fichier » (toujours activée) évite
+            # l'échec de sélection d'une ligne UNUSABLE depuis « Rejeter ».
+            file_column = _model_column_index(model, "file")
+            anchor = (
+                index.sibling(index.row(), file_column)
+                if file_column is not None else index
+            )
             if index.row() not in selected_rows:
-                # Passer par une colonne toujours activée (colonne 1) évite
-                # l'échec de sélection d'une ligne UNUSABLE depuis la colonne 0.
-                anchor = index.sibling(index.row(), 1)
                 selection.select(
                     anchor,
                     QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows,
                 )
-            selection.setCurrentIndex(
-                index.sibling(index.row(), 1), QItemSelectionModel.NoUpdate
-            )
+            selection.setCurrentIndex(anchor, QItemSelectionModel.NoUpdate)
         selected_pairs: list[tuple[str, str]] = []
         if selection is not None:
             for row_index in sorted(
-                selection.selectedRows(0), key=lambda idx: idx.row()
+                selection.selectedRows(), key=lambda idx: idx.row()
             ):
                 path = PhotoGalleryView._path_of_index(row_index)
                 if path:

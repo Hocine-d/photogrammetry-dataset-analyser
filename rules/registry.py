@@ -37,6 +37,7 @@ from rules.duplicate_rules import DuplicateExactRule
 from rules.image_rules import (
     ApertureHighRule,
     ExifWarningRule,
+    FlashFiredRule,
     GpsIncompleteRule,
     IsoHighRule,
     SlowShutterRule,
@@ -51,6 +52,7 @@ PHOTO_RULES: tuple[BaseRule, ...] = (
     IsoHighRule(),
     SlowShutterRule(),
     GpsIncompleteRule(),
+    FlashFiredRule(),
 )
 
 #: Règles de portée « dataset ».

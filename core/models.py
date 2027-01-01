@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from core.immutable import deep_freeze
+from core.read_mode import ReadCheckDecision
 
 _EnumT = TypeVar("_EnumT", bound=Enum)
 
@@ -228,8 +229,13 @@ def _coerce_enum(value: Any, enum_cls: type[_EnumT], *, field_name: str) -> _Enu
     )
 
 
-def _is_naive_datetime(dt: datetime) -> bool:
-    """Vrai si ``dt`` est naïf selon Python (``tzinfo is None`` ou ``utcoffset() is None``)."""
+def is_naive_datetime(dt: datetime) -> bool:
+    """Vrai si ``dt`` est naïf selon Python (``tzinfo is None`` ou ``utcoffset() is None``).
+
+    Prédicat unique partagé par le moteur, ``core/time_range.py``, la Carte GPS,
+    le rapport HTML et la Frise temporelle pour partitionner les dates sans
+    fuseau et avec fuseau.
+    """
     return dt.tzinfo is None or dt.utcoffset() is None
 
 
@@ -340,6 +346,7 @@ class PhotoRecord:
     subsec: str | None = None
     orientation_tag: int | None = None
     white_balance: str | None = None
+    flash_fired: bool | None = None
     gps: GpsData | None = None
     gps_state: GpsState = GpsState.ABSENT
     exif_warnings: tuple[str, ...] = ()
@@ -473,8 +480,8 @@ class TemporalCohort:
             )
         entries = tuple(self.entries)
         if entries:
-            first_naive = _is_naive_datetime(entries[0].refined)
-            if any(_is_naive_datetime(entry.refined) != first_naive for entry in entries[1:]):
+            first_naive = is_naive_datetime(entries[0].refined)
+            if any(is_naive_datetime(entry.refined) != first_naive for entry in entries[1:]):
                 raise ValueError(
                     "Une cohorte temporelle ne peut pas mêler dates naïves et offset-aware."
                 )
@@ -610,6 +617,7 @@ class DatasetReport(_WeakRefSlot):
     findings: tuple[Finding, ...]
     ignored_files: tuple[str, ...] = ()
     is_partial: bool = False
+    read_check: ReadCheckDecision | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -635,6 +643,18 @@ class DatasetReport(_WeakRefSlot):
             lambda: _build_findings_index(self),
         )
         return index.get(relative_path, ())
+
+    def warm_caches(self) -> None:
+        """Pré-remplit les caches internes (index des constats) hors thread UI.
+
+        Thread-safe et idempotente : ne mute pas l'objet gelé et ne fait que
+        garantir la présence de l'index dans ``_FINDINGS_INDEX_CACHE``.
+        """
+        _cache_get_or_build(
+            _FINDINGS_INDEX_CACHE,
+            self,
+            lambda: _build_findings_index(self),
+        )
 
     def counts_by_severity(self) -> dict[str, int]:
         """Compteurs de signalements par niveau.

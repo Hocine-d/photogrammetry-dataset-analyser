@@ -60,56 +60,65 @@ def scan_dataset(source: Path, config: Mapping[str, object]) -> ScanResult:
     subdirs: list[str] = []
 
     try:
-        entries = sorted(source.iterdir(), key=lambda p: p.name)
+        with os.scandir(source) as scandir_it:
+            entries = sorted(scandir_it, key=lambda e: e.name)
     except OSError as exc:
         LOGGER.error("Impossible de lire le dossier source %s : %s", source, exc)
         raise
 
     for entry in entries:
+        entry_name = entry.name
+        entry_path = source / entry_name
+        is_symlink = entry.is_symlink()
         try:
-            info = os.lstat(entry)
+            if is_symlink:
+                try:
+                    target_info = os.stat(entry_path)
+                except FileNotFoundError:
+                    # Lien cassé : ignoré comme entrée non régulière.
+                    ignored.append(entry_name)
+                    continue
+                effective_mode = target_info.st_mode
+            else:
+                # Sous Windows, stat() du DirEntry est issu de l'énumération (cache).
+                info = entry.stat(follow_symlinks=False)
+                effective_mode = info.st_mode
         except FileNotFoundError:
-            ignored.append(entry.name)
+            ignored.append(entry_name)
             continue
         except OSError as exc:
-            LOGGER.error("Entrée inaccessible dans %s (%s) : %s", source, entry.name, exc)
-            raise
-        is_symlink = stat.S_ISLNK(info.st_mode)
-        if is_symlink:
-            try:
-                target_info = os.stat(entry)
-            except FileNotFoundError:
-                # Lien cassé : ignoré comme entrée non régulière.
-                ignored.append(entry.name)
-                continue
-            except OSError as exc:
+            if is_symlink:
                 LOGGER.error(
                     "Cible de lien inaccessible dans %s (%s) : %s",
                     source,
-                    entry.name,
+                    entry_name,
                     exc,
                 )
-                raise
-            effective_mode = target_info.st_mode
-        else:
-            effective_mode = info.st_mode
+            else:
+                LOGGER.error(
+                    "Entrée inaccessible dans %s (%s) : %s",
+                    source,
+                    entry_name,
+                    exc,
+                )
+            raise
         if stat.S_ISDIR(effective_mode) and not (is_symlink and follow_symlinks):
-            subdirs.append(entry.name)
+            subdirs.append(entry_name)
             continue
         if not stat.S_ISREG(effective_mode):
             # Ni fichier régulier ni dossier retenu (socket, fifo, lien cassé, lien vers
             # dossier si follow_symlinks=true…) : ignoré.
-            ignored.append(entry.name)
+            ignored.append(entry_name)
             continue
         if is_symlink and not follow_symlinks:
-            LOGGER.debug("Lien symbolique ignoré (follow_symlinks=false) : %s", entry)
-            ignored.append(entry.name)
+            LOGGER.debug("Lien symbolique ignoré (follow_symlinks=false) : %s", entry_path)
+            ignored.append(entry_name)
             continue
-        ext = entry.suffix.lower()
+        ext = entry_path.suffix.lower()
         if ext in pixel_exts or ext in metadata_exts:
-            candidates.append(entry)
+            candidates.append(entry_path)
         else:
-            ignored.append(entry.name)
+            ignored.append(entry_name)
 
     if subdirs:
         LOGGER.info(

@@ -923,6 +923,7 @@ class MainWindow(QMainWindow):
             self.metashape_panel.detect()
             self.source_panel.refresh_enabled()
             self.metashape_panel.refresh_buttons()
+            self.metashape_panel.on_metashape_settings_changed()
             self.results_panel.refresh_status_counts()
 
     def closeEvent(self, event) -> None:

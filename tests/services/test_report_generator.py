@@ -726,8 +726,10 @@ class TestInventoryCsv:
                     gps=GpsData(48.0, 2.0),
                     gps_state=GpsState.OK,
                     white_balance="Auto",
+                    flash_fired=True,
                 ),
-                make_photo("b.jpg"),
+                make_photo("b.jpg", flash_fired=False),
+                make_photo("c.jpg", flash_fired=None),
             ),
             findings=(
                 make_finding("iso_high", Severity.ATTENTION, ("a.jpg",)),
@@ -740,10 +742,12 @@ class TestInventoryCsv:
 
         reader = csv.reader(io.StringIO(data.decode("utf-8-sig")))
         rows = list(reader)
+        assert len(INVENTORY_COLUMNS) == 28
         assert rows[0] == list(INVENTORY_COLUMNS)
         header = rows[0]
         a_row = dict(zip(header, rows[1], strict=True))
         b_row = dict(zip(header, rows[2], strict=True))
+        c_row = dict(zip(header, rows[3], strict=True))
 
         assert a_row["relative_path"] == "a.jpg"
         assert a_row["size_bytes"] == "123"
@@ -755,12 +759,17 @@ class TestInventoryCsv:
         assert a_row["exposure_time_s"] == "0.004"
         assert a_row["datetime_original"] == "2024-01-26T23:05:13"
         assert a_row["has_gps"] == "true"
+        assert a_row["white_balance"] == "Auto"
+        assert a_row["flash_fired"] == "true"
         assert a_row["status"] == PhotoStatus.KEPT.value
         assert a_row["findings"] == "iso_high;aperture_high"
 
         assert b_row["status"] == PhotoStatus.TO_REVIEW.value
         assert b_row["has_gps"] == "false"
+        assert b_row["flash_fired"] == "false"
         assert b_row["findings"] == ""
+        assert c_row["flash_fired"] == ""
+        assert c_row["status"] == PhotoStatus.TO_REVIEW.value
 
 
 class TestHtmlReport:
@@ -837,6 +846,40 @@ class TestExportBundle:
         assert result.json_file.is_file()
         payload = json.loads(result.json_file.read_text(encoding="utf-8"))
         assert payload["export_options"]["include_inventory_csv"] is False
+
+    def test_json_can_be_disabled(self, tmp_path: Path) -> None:
+        report = make_report(photos=(make_photo("a.jpg"),))
+        html_only = tmp_path / "html_seul"
+        result = export_bundle(
+            report,
+            {},
+            html_only,
+            {},
+            include_inventory=False,
+            include_json=False,
+        )
+        assert result.html_file.is_file()
+        assert result.json_file is None
+        assert result.inventory_file is None
+        assert sorted(path.name for path in html_only.iterdir()) == [
+            result.html_file.name
+        ]
+
+        csv_kept = export_bundle(
+            report,
+            {},
+            tmp_path / "html_csv",
+            {},
+            include_json=False,
+        )
+        assert csv_kept.html_file.is_file()
+        assert csv_kept.json_file is None
+        assert csv_kept.inventory_file is not None
+        assert csv_kept.inventory_file.is_file()
+        assert sorted(path.name for path in (tmp_path / "html_csv").iterdir()) == [
+            csv_kept.inventory_file.name,
+            csv_kept.html_file.name,
+        ]
 
     def test_output_directory_is_created(self, tmp_path: Path) -> None:
         report = make_report()

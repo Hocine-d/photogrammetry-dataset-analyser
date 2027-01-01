@@ -236,6 +236,7 @@ def test_exif_coverage_rule_complete() -> None:
         exposure_time_s=0.004,
         datetime_original=datetime(2026, 5, 1, 10, 0),
         white_balance="Auto",
+        flash_fired=True,
         orientation_tag=1,
         gps=make_gps(),
     )
@@ -259,6 +260,7 @@ def test_exif_coverage_rule_missing_or_blank_key_fields() -> None:
         camera_model="A7R4",
         focal_length_mm=24.0,
         datetime_original=dt,
+        flash_fired=True,
         gps=make_gps(),
     )
     blank_make = make_photo(
@@ -268,6 +270,7 @@ def test_exif_coverage_rule_missing_or_blank_key_fields() -> None:
         focal_length_mm=24.0,
         datetime_original=dt + timedelta(minutes=1),
         iso=400,
+        flash_fired=False,
     )
     no_focal = make_photo(
         "no_focal.jpg",
@@ -309,6 +312,7 @@ def test_exif_coverage_rule_missing_or_blank_key_fields() -> None:
     assert presence["gps"] == 1
     assert presence["iso"] == 1
     assert presence["lens_model"] == 1
+    assert presence["flash_fired"] == 2  # True et False comptent comme tag présent
 
 
 def test_exif_coverage_rule_missing_key_fields_are_ordered_per_photo() -> None:
@@ -800,6 +804,17 @@ def test_white_balance_variation_rule() -> None:
         )
     )
     assert rule.evaluate(same_wb) == ()
+
+    # Une simple différence de casse ou d'espaces ne crée pas deux groupes.
+    case_only_wb = make_context(
+        photos=(
+            make_photo("a.jpg", white_balance="auto"),
+            make_photo("b.jpg", white_balance="AUTO"),
+            make_photo("c.jpg", white_balance=" Auto "),
+            make_photo("d.jpg", white_balance=None),
+        )
+    )
+    assert rule.evaluate(case_only_wb) == ()
 
     mixed_wb = make_context(
         photos=(

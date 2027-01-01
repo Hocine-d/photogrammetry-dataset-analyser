@@ -272,18 +272,22 @@ class ResultsPanel(QGroupBox):
         self.table = PhotoTableView()
         self.table.setModel(self.proxy)
         self.table.setSortingEnabled(True)
-        self.table.sortByColumn(1, Qt.AscendingOrder)
+        initial_sort_column = self.model.initial_sort_column()
+        if initial_sort_column is not None:
+            self.table.sortByColumn(initial_sort_column, Qt.AscendingOrder)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().hide()
-        self.table.setColumnWidth(0, 60)
-        self.table.setColumnWidth(1, 190)
-        self.table.setColumnWidth(2, 150)  # « Date et heure »
+        for column_index, column in enumerate(self.model.columns):
+            if column.width is not None:
+                self.table.setColumnWidth(column_index, column.width)
         self.table.horizontalHeader().setStretchLastSection(True)
         self._reject_delegate = RejectColumnDelegate(self.table)
-        self.table.setItemDelegateForColumn(0, self._reject_delegate)
+        reject_column = self.model.column_index("reject")
+        if reject_column is not None:
+            self.table.setItemDelegateForColumn(reject_column, self._reject_delegate)
         self.table.rejectionRequested.connect(self._set_rejection)
         self.table.showInGalleryRequested.connect(self._show_photo_in_gallery)
         self.table.showInTimelineRequested.connect(self._show_photo_in_timeline)
@@ -294,13 +298,17 @@ class ResultsPanel(QGroupBox):
         self.gallery.showInTableRequested.connect(self._show_photo_in_table)
         self.gallery.showInTimelineRequested.connect(self._show_photo_in_timeline)
         self.gallery.showInGpsMapRequested.connect(self._show_photo_in_gps_map)
-        self.gallery.selectionChanged.connect(self._on_view_selection_changed)
+        self.gallery.selectionChanged.connect(
+            lambda paths: self._on_view_selection_changed(paths, source=self.gallery)
+        )
         self.gallery.rejectionRequested.connect(self._set_rejection)
 
         self.timeline = PhotoTimelineView()
         self.timeline.set_model(self.proxy)
         self.timeline.set_shared_selection(True)
-        self.timeline.selectionChanged.connect(self._on_view_selection_changed)
+        self.timeline.selectionChanged.connect(
+            lambda paths: self._on_view_selection_changed(paths, source=self.timeline)
+        )
         self.timeline.hide_rejected_check.toggled.connect(
             lambda _checked: self._sync_selection_to_views()
         )
@@ -311,7 +319,9 @@ class ResultsPanel(QGroupBox):
 
         self.gps_map = PhotoGpsMapView()
         self.gps_map.set_model(self.proxy)
-        self.gps_map.selectionChanged.connect(self._on_view_selection_changed)
+        self.gps_map.selectionChanged.connect(
+            lambda paths: self._on_view_selection_changed(paths, source=self.gps_map)
+        )
         self.gps_map.rejectionRequested.connect(self._set_rejection)
         self.gps_map.showInTableRequested.connect(self._show_photo_in_table)
         self.gps_map.showInGalleryRequested.connect(self._show_photo_in_gallery)
@@ -406,7 +416,9 @@ class ResultsPanel(QGroupBox):
         actions.addWidget(self.prepare_dataset_button)
         layout.addLayout(actions)
 
-        self.table.selectionChanged.connect(self._on_view_selection_changed)
+        self.table.selectionChanged.connect(
+            lambda paths: self._on_view_selection_changed(paths, source=self.table)
+        )
         self.model.rejectionToggled.connect(self._on_model_rejection_toggled)
         for combo, name in (
             (self.filter_bar.rule, "rule_filter"),
@@ -585,6 +597,7 @@ class ResultsPanel(QGroupBox):
             self.gps_map.clear()
             self.model.set_report(report)
             self.gps_map.set_report(report)
+            self.timeline.apply_default_session_gap(report.photos)
         rounding = report.analysis_config.get("analysis", {}).get(
             "focal_group_rounding_mm", DEFAULT_FOCAL_ROUNDING_MM
         )
@@ -876,7 +889,7 @@ class ResultsPanel(QGroupBox):
         row = self.model.row_of(relative_path)
         if row is None:
             return
-        proxy_index = self.proxy.mapFromSource(self.model.index(row, 0))
+        proxy_index = self.proxy.mapFromSource(self.model.row_index(row))
         if not proxy_index.isValid():
             return
         self._show_table_view()
@@ -891,7 +904,7 @@ class ResultsPanel(QGroupBox):
         row = self.model.row_of(relative_path)
         if row is None:
             return
-        proxy_index = self.proxy.mapFromSource(self.model.index(row, 0))
+        proxy_index = self.proxy.mapFromSource(self.model.row_index(row))
         if not proxy_index.isValid():
             return
         self._show_gallery_view()
@@ -974,16 +987,20 @@ class ResultsPanel(QGroupBox):
             normalized.append(path)
         return normalized
 
-    def _apply_table_gallery_selection(self, paths: Sequence[str]) -> None:
+    def _apply_table_gallery_selection(
+        self, paths: Sequence[str], *, skip: QWidget | None = None
+    ) -> None:
         indexes = []
         for path in paths:
             row = self.model.row_of(path)
             if row is None:
                 continue
-            proxy_index = self.proxy.mapFromSource(self.model.index(row, 0))
+            proxy_index = self.proxy.mapFromSource(self.model.row_index(row))
             if proxy_index.isValid():
                 indexes.append(proxy_index)
         for view in (self.table, self.gallery):
+            if view is skip:
+                continue
             selection = view.selectionModel()
             if selection is None:
                 continue
@@ -998,15 +1015,21 @@ class ResultsPanel(QGroupBox):
                 selection.setCurrentIndex(indexes[0], QItemSelectionModel.NoUpdate)
             selection.blockSignals(False)
 
-    def _sync_selection_to_views(self) -> None:
-        """Applique la sélection partagée aux 4 vues sans réémettre de signaux."""
+    def _sync_selection_to_views(self, *, source: QWidget | None = None) -> None:
+        """Applique la sélection partagée aux 4 vues sans réémettre de signaux.
+
+        ``source`` est la vue à l'origine du changement (``None`` pour une
+        synchronisation programmatique) : elle n'est pas resélectionnée afin de
+        préserver son index courant, ancre de la sélection clavier native
+        (Shift+flèches) dans le tableau et la galerie.
+        """
         if self._syncing_selection:
             return
         self._syncing_selection = True
         try:
             with self._selection_guard():
                 paths = tuple(self._shared_selection)
-                self._apply_table_gallery_selection(paths)
+                self._apply_table_gallery_selection(paths, skip=source)
                 self.timeline.set_selected_paths(paths)
                 self.gps_map.set_selected_paths(paths)
         finally:
@@ -1030,7 +1053,9 @@ class ResultsPanel(QGroupBox):
         self._sync_selection_to_views()
         self._update_detail()
 
-    def _on_view_selection_changed(self, paths: list[str]) -> None:
+    def _on_view_selection_changed(
+        self, paths: list[str], *, source: QWidget | None = None
+    ) -> None:
         """Met à jour la sélection partagée depuis une interaction dans une vue."""
         if self._selection_change_suspended or self._syncing_selection:
             return
@@ -1050,7 +1075,7 @@ class ResultsPanel(QGroupBox):
             anchor = normalized[0]
         self._shared_selection = normalized
         self._selection_anchor = anchor
-        self._sync_selection_to_views()
+        self._sync_selection_to_views(source=source)
         self._update_detail()
 
     def _select_paths_in_views(self, paths: list[str]) -> None:
@@ -1074,7 +1099,7 @@ class ResultsPanel(QGroupBox):
     def _filtered_paths(self) -> list[str]:
         paths = []
         for row in range(self.proxy.rowCount()):
-            source_index = self.proxy.mapToSource(self.proxy.index(row, 0))
+            source_index = self.proxy.mapToSource(self.proxy.row_index(row))
             path = self.model.relative_path(source_index.row())
             if path:
                 paths.append(path)

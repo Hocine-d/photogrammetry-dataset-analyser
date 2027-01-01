@@ -259,6 +259,31 @@ class TestBuildRows:
         assert row.tokens["dimensions"] == "[6000,4000]"
         assert row.tokens["gps"] == '"absent"'
 
+    def test_white_balance_tokens_and_profile_group_ignore_case(self) -> None:
+        report = make_report(
+            photos=(
+                make_photo("a.jpg", white_balance="auto"),
+                make_photo("b.jpg", white_balance="AUTO"),
+                make_photo("c.jpg", white_balance="Manual"),
+            )
+        )
+        rows = {row.photo.relative_path: row for row in build_rows(report, {})}
+        # Les deux variantes de casse portent le même jeton : un clic sur le
+        # groupe « auto » filtre bien les deux photographies dans la table.
+        assert rows["a.jpg"].tokens["white_balance"] == '"auto"'
+        assert rows["b.jpg"].tokens["white_balance"] == '"auto"'
+        assert rows["c.jpg"].tokens["white_balance"] == '"manual"'
+
+        html = render_html_report(
+            report, {}, include_gps=False, max_rows=100, narratives=[]
+        )
+        start = html.index('<section id="profil">')
+        profile = html[start : html.index("</section>", start)]
+        assert profile.count('data-kind="white_balance"') == 2
+        assert 'data-kind="white_balance" data-key="&quot;auto&quot;"' in profile
+        assert '<span class="lab">auto</span><span class="num">2 \u00b7 ' in profile
+        assert '<span class="lab">Manual</span><span class="num">1 \u00b7 ' in profile
+
     @pytest.mark.parametrize("width", [None, 0])
     def test_missing_or_zero_dimensions_have_no_pixel_sort_value(
         self, width: int | None
@@ -297,6 +322,79 @@ class TestBuildRows:
         rows = build_rows(report, {})
         assert [row.photo.relative_path for row in rows] == ["a.jpg", "b.jpg"]
         assert rows[0].level == "problematique"
+
+
+class TestFlashColumn:
+    _HEADER_RE = re.compile(
+        r'<th scope="col" data-sort="[^"]*"><button type="button">([^<]+)</button></th>'
+    )
+
+    def test_flash_column_sits_between_speed_and_gps(self) -> None:
+        report = make_report(photos=(make_photo("a.jpg", flash_fired=True),))
+        html = render_html_report(
+            report, {}, include_gps=False, max_rows=100, narratives=[]
+        )
+        assert self._HEADER_RE.findall(html) == [
+            "Fichier",
+            "Niveau",
+            "Signalements",
+            "Statut",
+            "Date et heure",
+            "Format",
+            "Dimensions",
+            "Orientation",
+            "Appareil",
+            "Focale",
+            "Ouv.",
+            "ISO",
+            "Vitesse",
+            "Flash",
+            "GPS",
+            "Lecture",
+        ]
+        html_with_gps = render_html_report(
+            report, {}, include_gps=True, max_rows=100, narratives=[]
+        )
+        headers_with_gps = self._HEADER_RE.findall(html_with_gps)
+        assert headers_with_gps[-3:] == ["GPS", "Coordonnées", "Lecture"]
+
+    def test_flash_cells_true_false_none(self) -> None:
+        report = make_report(
+            photos=(
+                make_photo("fired.jpg", flash_fired=True),
+                make_photo("not_fired.jpg", flash_fired=False),
+                make_photo("unknown.jpg", flash_fired=None),
+            )
+        )
+        rows = {row.photo.relative_path: row for row in build_rows(report, {})}
+        cell_re = re.compile(r"<td\b[^>]*>.*?</td>", re.DOTALL)
+        fired_cells = cell_re.findall(_row_html(rows["fired.jpg"], include_gps=False))
+        not_fired_cells = cell_re.findall(
+            _row_html(rows["not_fired.jpg"], include_gps=False)
+        )
+        unknown_cells = cell_re.findall(_row_html(rows["unknown.jpg"], include_gps=False))
+        assert len(fired_cells) == 16
+        assert fired_cells[13] == "<td>Oui</td>"
+        assert not_fired_cells[13] == "<td>Non</td>"
+        assert unknown_cells[13] == "<td></td>"
+
+    def test_flash_finding_block_and_level_filter(self) -> None:
+        report = make_report(
+            photos=(make_photo("a.jpg", flash_fired=True),),
+            findings=(
+                make_finding(
+                    "flash_fired",
+                    Severity.INFORMATION,
+                    ("a.jpg",),
+                    message="Flash déclenché lors de la prise de vue.",
+                    recommendation="L'usage du flash peut entraîner des variations d'éclairage.",
+                ),
+            ),
+        )
+        html = build_html_report(report, {"a.jpg": PhotoStatus.KEPT.value})
+        assert 'data-rule-btn="flash_fired"' in html
+        assert "Flash déclenché (1)" in html
+        assert "Information (1)" in html
 
 
 class TestRenderHtmlReport:

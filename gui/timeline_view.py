@@ -26,9 +26,9 @@ import html
 import math
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -56,7 +56,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
@@ -70,7 +69,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.models import SEVERITY_LABELS, SEVERITY_ORDER
+from core.models import SEVERITY_LABELS, SEVERITY_ORDER, is_naive_datetime
+from core.time_range import (
+    AWARE_BASE,
+    NAIVE_BASE,
+    SESSION_MIN_GAP_SECONDS,
+    adaptive_session_gaps_by_base,
+    format_duration,
+    format_temporal_axis,
+    format_time_range_span,
+    refine_with_subsec,
+    temporal_axis_seconds,
+    temporal_base,
+)
 from gui import CONTEXT_MENU_QSS
 from gui.gps_projection import is_valid_lat_lon
 from gui.photo_detail import SEVERITY_COLORS
@@ -80,19 +91,19 @@ from gui.results_view import (
     PhotoGalleryView,
     display_status_label,
 )
+from gui.ui_helpers import _CompactPopupComboBox
 from gui.workflow_state import (
     LOCK_REASON_DUPLICATES,
     lock_reason_menu_label,
     lock_reason_tooltip,
     model_lock_reason,
 )
+from rules.base_rule import normalize_text_key
 from rules.messages import fr_number
 
-_TIMELINE_PALETTES = {
-    "Spectral": ("#4cc9f0", "#f72585", "#9d4edd", "#ff9e00", "#06d6a0", "#ffd60a", "#ef476f", "#118ab2"),
-    "Océan": ("#38bdf8", "#22d3ee", "#2dd4bf", "#60a5fa", "#818cf8", "#a5b4fc", "#0ea5e9", "#67e8f9"),
-    "Braise": ("#ff9e00", "#ffd60a", "#ef476f", "#f72585", "#fb8500", "#ffb703", "#e5383b", "#ff7096"),
-}
+_TIMELINE_PALETTE = (
+    "#4cc9f0", "#f72585", "#9d4edd", "#ff9e00", "#06d6a0", "#ffd60a", "#ef476f", "#118ab2",
+)
 
 _TIMELINE_SHAPES = ("circle", "square", "triangle", "diamond", "bar", "cross", "dot", "chevron")
 
@@ -100,6 +111,8 @@ _TIMELINE_STATUS_COLORS = {"conserved": "#22c55e", "rejected": "#ef4444", "unusa
 
 _COMPRESSED_EXPONENT = 0.35
 _MIN_GAP_THRESHOLD_S = 0.5
+_DEFAULT_SESSION_MINUTES = int(SESSION_MIN_GAP_SECONDS // 60)
+_DEFAULT_SESSION_MAX_MINUTES = 1440
 _MIN_TICK_SPACING_PX = 52
 _MARK_HEIGHT_PX = 98
 _SELECTED_MARK_HEIGHT_FACTOR = 1.10
@@ -119,76 +132,134 @@ def _painter_scope(device):
             painter.end()
 
 
-def _photo_epoch(record):
-    """Secondes epoch de la prise de vue, ou None si absente ou invalide."""
+def _photo_time(record) -> tuple[str, float] | None:
+    """Base et coordonnée d'axe de la prise de vue, ou ``None`` si absente/invalide.
+
+    Une date naïve est exprimée en heure murale (sans fuseau local ni règle
+    d'heure d'été), une date offset-aware en instant UTC réel ; la
+    sous-seconde EXIF est intégrée comme dans ``core/time_range.py``. Les
+    valeurs numériques ou ISO sont tolérées par héritage : un nombre est un
+    epoch absolu (base avec fuseau), une chaîne ISO naïve reste sans fuseau.
+    """
     value = getattr(record, "datetime_original", None)
     if value is None or isinstance(value, bool):
         return None
-    epoch = None
-    if isinstance(value, (int, float)):
-        epoch = float(value)
-    else:
-        stamp = getattr(value, "timestamp", None)
-        if callable(stamp):
+    if not isinstance(value, datetime):
+        if isinstance(value, (int, float)):
+            seconds = float(value)
+            if not math.isfinite(seconds):
+                return None
+            return (AWARE_BASE, seconds)
+        if isinstance(value, str):
             try:
-                epoch = float(stamp())
+                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+        else:
+            stamp = getattr(value, "timestamp", None)
+            if not callable(stamp):
+                return None
+            try:
+                seconds = float(stamp())
             except (OverflowError, OSError, ValueError):
                 return None
-        elif isinstance(value, str):
-            try:
-                epoch = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-            except (OverflowError, OSError, ValueError):
+            if not math.isfinite(seconds):
                 return None
-    if epoch is None or not math.isfinite(epoch):
-        return None
-    return epoch
+            return (AWARE_BASE, seconds)
+    moment = refine_with_subsec(value, getattr(record, "subsec", None))
+    return (temporal_base(moment), temporal_axis_seconds(moment))
 
 
 def _fmt_span(seconds: float) -> str:
-    """Formate une durée pour les bandereaux (« trou », extrême de frise).
+    """Formate une durée (« trou ») comme la carte « Plage temporelle ».
 
-    Plages continues : < 90 s en dixièmes de seconde, < 60 min en minutes,
-    < 48 h en « h min », au-delà en jours décimaux. Les bornes évitent les
-    sauts d'affichage (une durée de 3590 s reste plafonnée à « 59 min »,
-    et 3600 s s'affiche « 1 h 00 » dès la première heure).
+    Délègue à ``core.time_range.format_duration`` : secondes entières sous
+    90 s, minutes arrondies, puis heures avec minutes sur deux chiffres.
+    Retourne « — » pour une valeur non numérique ou non finie.
+    """
+    return format_duration(seconds)
+
+
+def _fmt_time_span(start_seconds: float, end_seconds: float, *, aware: bool = False) -> str:
+    """Formate la plage du pied de frise comme la carte « Plage temporelle ».
+
+    Les coordonnées d'axe sont converties en instants UTC (heure murale
+    restituée pour la base naïve, instant réel pour la base avec fuseau) ;
+    la mention ``UTC`` n'est ajoutée qu'une fois, à la fin de la plage.
     """
     try:
-        value = float(seconds)
-    except (TypeError, ValueError):
+        start = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
+            seconds=float(start_seconds)
+        )
+        end = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
+            seconds=float(end_seconds)
+        )
+    except (OverflowError, TypeError, ValueError):
         return "—"
-    if not math.isfinite(value):
-        return "—"
-    value = max(0.0, value)
-    if value < 90:
-        return f"{value:.1f} s"
-    if value < 3600:
-        minutes = min(59, int(round(value / 60)))
-        return f"{minutes} min"
-    if value < 172800:
-        hours = int(value // 3600)
-        minutes = int((value % 3600) // 60)
-        return f"{hours} h {minutes:02d}"
-    return f"{value / 86400:.1f} j"
+    return format_time_range_span(start, end, suffix=" UTC" if aware else "")
 
 
-def _fmt_local(epoch: float, strftime_format: str) -> str:
-    """Formatage local d'un instant epoch, protégé : une date EXIF aberrante
-    (hors plage du système) affiche « — » au lieu de faire planter le rendu
-    de la frise, du tooltip ou des graduations."""
-    try:
-        return datetime.fromtimestamp(epoch).strftime(strftime_format)
-    except (OverflowError, OSError, ValueError):
-        return "—"
+def _session_band_label(session_number: int, count: int, total_sessions: int) -> str:
+    """Libellé de bande de session : numéro, effectif et total des sessions."""
+    unit = "photo" if count <= 1 else "photos"
+    total_unit = "session" if total_sessions <= 1 else "sessions"
+    return (
+        f"Session {session_number}  ·  {count} {unit}  ·  "
+        f"Total {total_sessions} {total_unit}"
+    )
 
 
-def _fmt_tick(epoch: float, span: float) -> str:
+def _fmt_axis(seconds: float, strftime_format: str) -> str:
+    """Formatage UTC d'une coordonnée d'axe (heure murale restituée pour le naïf).
+
+    Protégé : une date EXIF aberrante affiche « — » au lieu de faire planter
+    le rendu de la frise, du tooltip ou des graduations. Ne dépend jamais du
+    fuseau local du poste.
+    """
+    return format_temporal_axis(seconds, strftime_format)
+
+
+def _format_offset(offset: timedelta) -> str:
+    """Décalage horaire EXIF au format ``+HH:MM`` / ``-HH:MM``."""
+    total_minutes = int(round(offset.total_seconds() / 60))
+    sign = "+" if total_minutes >= 0 else "-"
+    hours, minutes = divmod(abs(total_minutes), 60)
+    return f"{sign}{hours:02d}:{minutes:02d}"
+
+
+def _fmt_tick(epoch: float, span: float, *, aware: bool = False) -> str:
     if span < 180:
-        return _fmt_local(epoch, "%H:%M:%S")
-    if span < 172800:
-        return _fmt_local(epoch, "%H:%M")
-    if span < 2592000:
-        return _fmt_local(epoch, "%d/%m %H:%M")
-    return _fmt_local(epoch, "%d/%m/%y")
+        text = _fmt_axis(epoch, "%H:%M:%S")
+    elif span < 172800:
+        text = _fmt_axis(epoch, "%H:%M")
+    elif span < 2592000:
+        text = _fmt_axis(epoch, "%d/%m %H:%M")
+    else:
+        text = _fmt_axis(epoch, "%d/%m/%y")
+    if aware and text != "—":
+        text += " UTC"
+    return text
+
+
+def _entry_moment_text(entry) -> str:
+    """Date/heure de l'infobulle selon la base de l'entrée.
+
+    Sans fuseau : heure murale du boîtier telle quelle. Avec fuseau : heure
+    EXIF locale avec son décalage, suivie de l'instant UTC réel.
+    """
+    axis_text = _fmt_axis(entry["t"], "%d/%m/%Y %H:%M:%S")
+    if entry.get("base") != AWARE_BASE:
+        return axis_text
+    utc_text = f"{axis_text} UTC" if axis_text != "—" else axis_text
+    original = getattr(entry["record"], "datetime_original", None)
+    if isinstance(original, datetime) and not is_naive_datetime(original):
+        offset = original.utcoffset()
+        if offset is not None:
+            return (
+                f"{original.strftime('%d/%m/%Y %H:%M:%S')} "
+                f"{_format_offset(offset)} ({utc_text})"
+            )
+    return utc_text
 
 
 def _focal_key(record) -> float:
@@ -202,6 +273,12 @@ def _focal_key(record) -> float:
     if not math.isfinite(value) or value <= 0.0:
         return 0.0
     return round(value, 1)
+
+
+def _camera_key(record) -> str:
+    """Clé d'appareil normalisée (casse et espaces fusionnés, comme le profil)."""
+    label = getattr(record, "camera_label", None)
+    return normalize_text_key(label) if label else "—"
 
 
 def _entry_severity(model, relative_path: str) -> str:
@@ -300,6 +377,9 @@ class _TimelineCanvas(QWidget):
                     f"\n{len(owner._undated)} fichier(s) sans date EXIF : "
                     "impossible à placer sur l'axe."
                 )
+            off_note = owner._off_axis_note()
+            if off_note:
+                message += f"\n{off_note} (autre base non affichée)."
             painter.drawText(area, Qt.AlignCenter, message)
             return
         self._plot = QRect(
@@ -320,7 +400,16 @@ class _TimelineCanvas(QWidget):
                 x1 = min(plot.right(), self._x_of(entries[last]["pos"]) + 6)
                 if x1 <= plot.left() or x0 >= plot.right():
                     continue
-                tint = QColor(76, 201, 240, 16) if number % 2 == 0 else QColor(157, 78, 221, 16)
+                session_number = (
+                    owner._session_numbers[number]
+                    if number < len(owner._session_numbers)
+                    else number + 1
+                )
+                tint = (
+                    QColor(76, 201, 240, 16)
+                    if (session_number - 1) % 2 == 0
+                    else QColor(157, 78, 221, 16)
+                )
                 painter.fillRect(QRectF(x0, plot.top(), x1 - x0, plot.height()), tint)
                 if number > 0:
                     painter.setPen(QPen(QColor("#2a2e38"), 1, Qt.DashLine))
@@ -328,10 +417,10 @@ class _TimelineCanvas(QWidget):
                 avail = x1 - x0 - 10
                 if avail >= _MIN_SESSION_LABEL_WIDTH_PX:
                     count = last - first + 1
-                    unit = "photo" if count <= 1 else "photos"
+                    total_sessions = len(owner._session_choices) or len(owner._sessions)
                     painter.setPen(QColor("#8ab4ff"))
                     painter.setFont(small)
-                    label = f"Session {number + 1} · {count} {unit}"
+                    label = _session_band_label(session_number, count, total_sessions)
                     painter.drawText(
                         QRectF(x0 + 5, plot.top() + 3, avail, 15),
                         Qt.AlignLeft | Qt.AlignVCenter, label,
@@ -418,13 +507,19 @@ class _TimelineCanvas(QWidget):
             painter.fillRect(band, QColor(76, 201, 240, 40))
             painter.setPen(QPen(QColor("#4cc9f0"), 1))
             painter.drawRect(band)
+        notes: list[str] = []
         if owner._undated:
+            notes.append(f"{len(owner._undated)} sans date EXIF (hors axe)")
+        off_note = owner._off_axis_note()
+        if off_note:
+            notes.append(off_note)
+        if notes:
             painter.setPen(QColor("#f59e0b"))
             painter.setFont(small)
             painter.drawText(
                 QRect(plot.left(), area.bottom() - 18, plot.width(), 16),
                 Qt.AlignRight | Qt.AlignVCenter,
-                f"{len(owner._undated)} sans date EXIF (hors axe)",
+                " · ".join(notes),
             )
 
     def _draw_axis_ticks(
@@ -451,6 +546,8 @@ class _TimelineCanvas(QWidget):
             visible_span = (entries[-1]["t"] - entries[0]["t"]) * max(1e-9, owner._view1 - owner._view0)
         span_pos = max(1e-9, owner._view1 - owner._view0)
         ticks = min(8, len(visible))
+        aware = owner._is_aware_view()
+        half_width = 56 if aware else 40
         used: list[float] = []
         for step in range(ticks):
             position = owner._view0 + span_pos * (step / max(1, ticks - 1))
@@ -471,9 +568,9 @@ class _TimelineCanvas(QWidget):
             painter.drawLine(QPointF(px, plot.bottom()), QPointF(px, plot.bottom() + 4))
             painter.setPen(QColor("#9aa3b2"))
             painter.drawText(
-                QRectF(px - 40, plot.bottom() + 5, 80, 16),
+                QRectF(px - half_width, plot.bottom() + 5, half_width * 2, 16),
                 Qt.AlignCenter,
-                _fmt_tick(nearest["t"], visible_span),
+                _fmt_tick(nearest["t"], visible_span, aware=aware),
             )
 
     def mouseMoveEvent(self, event) -> None:
@@ -592,14 +689,25 @@ class PhotoTimelineView(QWidget):
         self._entries: list[dict] = []
         self._undated: list[dict] = []
         self._by_path: dict[str, dict] = {}
+        self._all_by_base: dict[str, list[dict]] = {NAIVE_BASE: [], AWARE_BASE: []}
+        self._base_counts: dict[str, int] = {NAIVE_BASE: 0, AWARE_BASE: 0}
+        self._active_base = NAIVE_BASE
+        self._session_defaults: dict[str, int] = {}
+        self._session_overrides: dict[str, int] = {}
+        self._last_external_selection: tuple[str, ...] | None = None
         self._sessions: list[tuple[int, int]] = []
         self._gaps: list[tuple[int, float]] = []
         self._bursts: list[tuple[int, int]] = []
+        self._selected_session: int | None = None
+        self._session_choices: list[tuple[int, int]] = []
+        self._session_numbers: list[int] = []
+        self._session_by_path: dict[str, int] = {}
         self._camera_keys: list[str] = []
         self._focal_keys: list[float] = []
         self._camera_index: dict[str, int] = {}
         self._focal_index: dict[float, int] = {}
         self._camera_counts: Counter[str] = Counter()
+        self._camera_labels: dict[str, str] = {}
         self._focal_counts: Counter[float] = Counter()
         self._selection: set[str] = set()
         self._view0, self._view1 = 0.0, 1.0
@@ -623,22 +731,43 @@ class PhotoTimelineView(QWidget):
         root.setSpacing(8)
         first = QHBoxLayout()
         first.setSpacing(8)
-        self.color_mode = QComboBox()
+        # Listes déroulantes compactes, comme la Carte GPS : le champ fermé et la
+        # popup partagent la largeur du libellé le plus long (+ marge).
+        self.base_mode = _CompactPopupComboBox()
+        self.base_mode.setToolTip(
+            "Base temporelle affichée sur la frise.\n"
+            "Sans : photographies sans fuseau, placées à leur heure murale de "
+            "boîtier (sans conversion ni règle d'heure d'été).\n"
+            "Avec : photographies avec fuseau, placées à leur instant réel (UTC)."
+        )
+        self.session_mode = _CompactPopupComboBox()
+        self.session_mode.addItem("Session : Toutes", -1)
+        self.session_mode.setToolTip(
+            "Vue par session : « Toutes » affiche la frise complète ; choisir une "
+            "session isole ses photographies et recale l'axe sur sa durée."
+        )
+        self.color_mode = _CompactPopupComboBox()
         for label, key in (("Statut", "status"), ("Appareil", "camera"), ("Focale", "focal"),
                            ("Niveau", "severity"), ("GPS", "gps")):
             self.color_mode.addItem("Couleur : " + label, key)
-        self.palette_mode = QComboBox()
-        for name in _TIMELINE_PALETTES:
-            self.palette_mode.addItem("Palette : " + name, name)
-        self.scale_mode = QComboBox()
+        self.scale_mode = _CompactPopupComboBox()
         for label, key in (("Temps réel", "time"), ("Temps compressé", "compressed")):
             self.scale_mode.addItem("Échelle : " + label, key)
         self.scale_mode.setCurrentIndex(0)
         self.session_spin = QSpinBox()
-        self.session_spin.setRange(1, 1440)
-        self.session_spin.setValue(15)
+        self.session_spin.setRange(1, _DEFAULT_SESSION_MAX_MINUTES)
+        self.session_spin.setValue(_DEFAULT_SESSION_MINUTES)
         self.session_spin.setSuffix(" min")
-        self.session_spin.setToolTip("Rupture au-delà de cet intervalle = nouvelle session.")
+        self.session_spin.setToolTip(
+            "Coupure au-delà de cet intervalle = nouvelle session.\n"
+            "Initialisé automatiquement par groupe (sans fuseau / avec fuseau) à "
+            "max(30 min, 4 × intervalle médian haut) (arrondi à la minute), comme "
+            "dans la Carte GPS et le rapport HTML.\n"
+            "En cas de fuseaux mixtes, chaque groupe conserve son propre seuil "
+            "adaptatif ; seul le groupe affiché est utilisé.\n"
+            "Les modifications ici restent locales à la frise et ne changent pas "
+            "le rapport."
+        )
         self.gap_spin = QDoubleSpinBox()
         self.gap_spin.setRange(1.5, 60.0)
         self.gap_spin.setValue(4.0)
@@ -654,8 +783,9 @@ class PhotoTimelineView(QWidget):
         self.burst_spin.setSingleStep(0.1)
         self.burst_spin.setSuffix(" s")
         self.burst_spin.setToolTip("Rafale = photos espacées de moins de ce délai.")
-        for widget in (self.color_mode, self.palette_mode, self.scale_mode,
-                       self.session_spin, self.gap_spin, self.burst_spin):
+        for widget in (self.base_mode, self.session_mode, self.color_mode,
+                       self.scale_mode, self.session_spin, self.gap_spin,
+                       self.burst_spin):
             first.addWidget(widget)
         first.addStretch(1)
         root.addLayout(first)
@@ -701,6 +831,28 @@ class PhotoTimelineView(QWidget):
             second.addWidget(widget)
         second.addStretch(1)
         root.addLayout(second)
+        self.base_bar = QWidget(self)
+        self.base_bar.setObjectName("timelineBaseBar")
+        base_layout = QHBoxLayout(self.base_bar)
+        base_layout.setContentsMargins(0, 0, 0, 0)
+        base_layout.setSpacing(8)
+        self.base_banner_label = QLabel(
+            "Fuseaux mixtes : deux groupes non comparables, un seul axe à la fois."
+        )
+        self.base_banner_label.setWordWrap(True)
+        self.base_banner_label.setStyleSheet(
+            "color: #f59e0b; background: transparent;"
+        )
+        self.base_banner_label.setToolTip(
+            "Les photos sans fuseau sont placées à leur heure murale de prise de vue "
+            "(heure du boîtier), sans conversion de fuseau. Les photos avec fuseau "
+            "sont placées à leur instant réel (UTC). Choisissez « Sans » ou « Avec » "
+            "dans le bouton Fuseau pour afficher un groupe sur l'axe ; les photos de "
+            "l'autre groupe restent hors axe."
+        )
+        base_layout.addWidget(self.base_banner_label, 1)
+        self.base_bar.setVisible(False)
+        root.addWidget(self.base_bar)
         self._canvas = _TimelineCanvas(self)
         root.addWidget(self._canvas, 1)
         self._footer_panel = QWidget(self)
@@ -728,10 +880,11 @@ class PhotoTimelineView(QWidget):
         legend_row.addWidget(self.dataset_label)
         footer_layout.addLayout(legend_row)
         root.addWidget(self._footer_panel)
+        self.base_mode.currentIndexChanged.connect(self._on_base_selected)
+        self.session_mode.currentIndexChanged.connect(self._on_session_selected)
         self.color_mode.currentIndexChanged.connect(self._on_appearance_changed)
-        self.palette_mode.currentIndexChanged.connect(self._on_appearance_changed)
         self.scale_mode.currentIndexChanged.connect(self._on_scale_changed)
-        self.session_spin.valueChanged.connect(self._on_structure_changed)
+        self.session_spin.valueChanged.connect(self._on_session_spin_changed)
         self.gap_spin.valueChanged.connect(self._on_structure_changed)
         self.burst_spin.valueChanged.connect(self._on_structure_changed)
         self.zoom_slider.valueChanged.connect(self._on_zoom_slider)
@@ -832,12 +985,7 @@ class PhotoTimelineView(QWidget):
         self._canvas.update()
 
     def _on_structure_changed(self, *_args) -> None:
-        self._sessions = []
-        self._gaps = []
-        self._bursts = []
-        self._compute_structure()
-        self._refresh_text()
-        self._canvas.update()
+        self._rebuild_active_entries(reset_view=False)
 
     def set_model(self, proxy) -> None:
         if self._proxy is not None:
@@ -861,16 +1009,192 @@ class PhotoTimelineView(QWidget):
             proxy.dataChanged.connect(self._on_data_changed)
         self._on_model_reset()
 
+    def _all_source_records(self) -> list:
+        proxy = self._proxy
+        if proxy is None:
+            return []
+        model = proxy.sourceModel()
+        if model is None or not hasattr(model, "record"):
+            return []
+        records = []
+        for row in range(model.rowCount()):
+            record = model.record(row)
+            if record is not None:
+                records.append(record)
+        return records
+
+    @staticmethod
+    def _default_session_minutes(photos: Sequence) -> dict[str, int]:
+        gaps = adaptive_session_gaps_by_base(photos)
+        return {
+            base: max(
+                1,
+                int(round(float(gaps.get(base, SESSION_MIN_GAP_SECONDS)) / 60.0)),
+            )
+            for base in (NAIVE_BASE, AWARE_BASE)
+        }
+
+    def _sync_session_spin(self) -> bool:
+        """Applique au spinbox le seuil (ou réglage manuel) de la base active."""
+        base = self._active_base
+        default_minutes = self._session_defaults.get(base, _DEFAULT_SESSION_MINUTES)
+        minutes = self._session_overrides.get(base, default_minutes)
+        max_minutes = max(_DEFAULT_SESSION_MAX_MINUTES, minutes, default_minutes)
+        changed = (
+            minutes != self.session_spin.value()
+            or max_minutes != self.session_spin.maximum()
+        )
+        self.session_spin.blockSignals(True)
+        try:
+            self.session_spin.setMaximum(max_minutes)
+            self.session_spin.setValue(minutes)
+        finally:
+            self.session_spin.blockSignals(False)
+        return changed
+
+    def _set_default_session_gap(self, photos: Sequence) -> bool:
+        self._session_defaults = self._default_session_minutes(photos)
+        self._session_overrides.clear()
+        return self._sync_session_spin()
+
+    def apply_default_session_gap(self, photos: Sequence) -> None:
+        """Initialise les seuils adaptatifs par base (sans / avec fuseau) sur ``photos``."""
+        if self._set_default_session_gap(photos):
+            self._on_structure_changed()
+
+    def _on_session_spin_changed(self, value: int) -> None:
+        # Modification manuelle : mémorisée pour la seule base affichée.
+        self._session_overrides[self._active_base] = int(value)
+        self._on_structure_changed()
+
+    def _is_aware_view(self) -> bool:
+        return self._active_base == AWARE_BASE
+
+    def _mixed_mode_active(self) -> bool:
+        return (
+            self._base_counts.get(NAIVE_BASE, 0) > 0
+            and self._base_counts.get(AWARE_BASE, 0) > 0
+        )
+
+    def _off_axis_count(self) -> int:
+        other = NAIVE_BASE if self._is_aware_view() else AWARE_BASE
+        return len(self._all_by_base.get(other, ()))
+
+    def _off_axis_summary(self) -> str:
+        other = NAIVE_BASE if self._is_aware_view() else AWARE_BASE
+        count = len(self._all_by_base.get(other, ()))
+        if count <= 0:
+            return ""
+        label = "sans" if other == NAIVE_BASE else "avec"
+        return f"{count} {label} fuseau"
+
+    def _off_axis_note(self) -> str:
+        summary = self._off_axis_summary()
+        return f"{summary} hors axe" if summary else ""
+
+    def _on_base_selected(self, index: int) -> None:
+        if index < 0:
+            return
+        base = self.base_mode.itemData(index)
+        if base in (NAIVE_BASE, AWARE_BASE):
+            self._show_base(base)
+
+    def _on_session_selected(self, index: int) -> None:
+        if index < 0:
+            return
+        data = self.session_mode.itemData(index)
+        selected = None if data in (None, -1) else int(data)
+        if selected == self._selected_session:
+            return
+        self._selected_session = selected
+        self._rebuild_active_entries(reset_view=True)
+
+    def _show_base(self, base: str, *, reset_view: bool = True) -> None:
+        if base not in (NAIVE_BASE, AWARE_BASE) or base == self._active_base:
+            return
+        self._active_base = base
+        self._selected_session = None
+        self._rebuild_active_entries(reset_view=reset_view)
+
+    @staticmethod
+    def _default_base(counts: dict[str, int]) -> str:
+        """Base par défaut : « Sans » dès qu'il existe, sinon « Avec ».
+
+        Un dossier mixte s'ouvre donc toujours sur la base sans fuseau ; un
+        dossier homogène sur son unique type de fuseau.
+        """
+        if counts.get(AWARE_BASE, 0) > 0 and counts.get(NAIVE_BASE, 0) == 0:
+            return AWARE_BASE
+        return NAIVE_BASE
+
+    def _refresh_base_controls(self) -> None:
+        naive_total = self._base_counts.get(NAIVE_BASE, 0)
+        aware_total = self._base_counts.get(AWARE_BASE, 0)
+        mixed = naive_total > 0 and aware_total > 0
+        if mixed:
+            options = (
+                (NAIVE_BASE, f"Fuseau : Sans ({naive_total})"),
+                (AWARE_BASE, f"Fuseau : Avec ({aware_total})"),
+            )
+        elif aware_total > 0 and naive_total == 0:
+            options = ((AWARE_BASE, f"Fuseau : Avec ({aware_total})"),)
+        else:
+            options = ((NAIVE_BASE, f"Fuseau : Sans ({naive_total})"),)
+        existing = tuple(
+            self.base_mode.itemData(i) for i in range(self.base_mode.count())
+        )
+        desired = tuple(base for base, _label in options)
+        self.base_mode.blockSignals(True)
+        try:
+            if existing != desired:
+                self.base_mode.clear()
+                for base, label in options:
+                    self.base_mode.addItem(label, base)
+            else:
+                for i, (_base, label) in enumerate(options):
+                    if self.base_mode.itemText(i) != label:
+                        self.base_mode.setItemText(i, label)
+            index = self.base_mode.findData(self._active_base)
+            self.base_mode.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self.base_mode.blockSignals(False)
+        self.base_bar.setVisible(mixed)
+
+    def _refresh_session_controls(self) -> None:
+        options: list[tuple[str, int]] = [("Session : Toutes", -1)]
+        for number, (first, last) in enumerate(self._session_choices):
+            count = last - first + 1
+            options.append((f"Session : {number + 1}  ({count})", number))
+        existing = tuple(
+            self.session_mode.itemData(i) for i in range(self.session_mode.count())
+        )
+        desired = tuple(data for _label, data in options)
+        self.session_mode.blockSignals(True)
+        try:
+            if existing != desired:
+                self.session_mode.clear()
+                for label, data in options:
+                    self.session_mode.addItem(label, data)
+            else:
+                for i, (label, _data) in enumerate(options):
+                    if self.session_mode.itemText(i) != label:
+                        self.session_mode.setItemText(i, label)
+            target = -1 if self._selected_session is None else self._selected_session
+            index = self.session_mode.findData(target)
+            self.session_mode.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self.session_mode.blockSignals(False)
+
     def _on_model_reset(self, *_args) -> None:
         previous_paths = set(self._by_path)
-        self._rebuild()
+        self._rebuild(reset_session_gap_from=previous_paths)
         current_paths = set(self._by_path)
         if not current_paths or current_paths.isdisjoint(previous_paths):
             self.reset_view()
 
     def _on_data_changed(self, top_left, bottom_right, _roles=()) -> None:
         proxy = self._proxy
-        if proxy is None or proxy.rowCount() != len(self._entries) + len(self._undated):
+        if proxy is None or proxy.rowCount() != len(self._by_path):
             self._rebuild()
             return
         model = proxy.sourceModel()
@@ -892,8 +1216,12 @@ class PhotoTimelineView(QWidget):
                 self._rebuild()
                 return
             entry = self._by_path[record.relative_path]
+            timed = _photo_time(record)
+            new_t = timed[1] if timed is not None else None
+            new_base = timed[0] if timed is not None else None
             if (
-                _photo_epoch(record) != entry["t"]
+                new_t != entry["t"]
+                or new_base != entry["base"]
                 or (record.camera_label or "—") != (entry["record"].camera_label or "—")
                 or _focal_key(record) != _focal_key(entry["record"])
             ):
@@ -906,12 +1234,13 @@ class PhotoTimelineView(QWidget):
         self._refresh_text()
         self._canvas.update()
 
-    def _rebuild(self, *_args) -> None:
+    def _rebuild(self, *_args, reset_session_gap_from: set[str] | None = None) -> None:
         self._canvas._hover = -1
         self._canvas._cancel_interaction()
         self._entries = []
         self._undated = []
         self._by_path = {}
+        self._all_by_base = {NAIVE_BASE: [], AWARE_BASE: []}
         self._sessions = []
         self._gaps = []
         self._bursts = []
@@ -926,38 +1255,132 @@ class PhotoTimelineView(QWidget):
                     record = model.record(source.row())
                     if record is None:
                         continue
-                    epoch = _photo_epoch(record)
+                    timed = _photo_time(record)
                     item = {
                         "row": row,
                         "path": record.relative_path,
-                        "t": epoch,
+                        "t": timed[1] if timed is not None else None,
+                        "base": timed[0] if timed is not None else None,
                         "record": record,
                         "status": model.status_code(record.relative_path),
                         "severity": _entry_severity(model, record.relative_path),
                         "pos": 0.0,
                     }
                     self._by_path[record.relative_path] = item
-                    if epoch is None:
+                    if timed is None:
                         self._undated.append(item)
                     else:
-                        self._entries.append(item)
-        self._entries.sort(key=lambda e: (e["t"], e["path"]))
-        self._camera_counts = Counter(
-            (e["record"].camera_label or "—") for e in self._entries
+                        self._all_by_base[timed[0]].append(item)
+        source_records = self._all_source_records()
+        counts = {NAIVE_BASE: 0, AWARE_BASE: 0}
+        for record in source_records:
+            timed = _photo_time(record)
+            if timed is not None:
+                counts[timed[0]] += 1
+        self._base_counts = counts
+        dataset_changed = False
+        if reset_session_gap_from is not None:
+            current_paths = set(self._by_path)
+            dataset_changed = (
+                not current_paths or current_paths.isdisjoint(reset_session_gap_from)
+            )
+        if dataset_changed or not self._session_defaults:
+            self._active_base = self._default_base(counts)
+            self._selected_session = None
+            self._set_default_session_gap(source_records)
+        elif counts[self._active_base] == 0 and (
+            counts[NAIVE_BASE] > 0 or counts[AWARE_BASE] > 0
+        ):
+            self._active_base = self._default_base(counts)
+            self._selected_session = None
+            self._set_default_session_gap(source_records)
+        self._rebuild_active_entries(reset_view=False)
+
+    def _active_known_paths(self) -> set[str]:
+        return {e["path"] for e in self._entries} | {
+            e["path"] for e in self._undated
+        }
+
+    def _rebuild_active_entries(self, *, reset_view: bool) -> None:
+        """Reconstruit l'axe de la base active (positions, structure, légende)."""
+        self._canvas._hover = -1
+        self._canvas._cancel_interaction()
+        # Purge d'abord la structure de l'ancien axe : un paint intermédiaire
+        # ne doit jamais voir les index de sessions de la base précédente.
+        self._sessions = []
+        self._gaps = []
+        self._bursts = []
+        full_entries = sorted(
+            self._all_by_base.get(self._active_base, []),
+            key=lambda e: (e["t"], e["path"]),
         )
-        self._focal_counts = Counter(_focal_key(e["record"]) for e in self._entries)
-        self._camera_keys = sorted(self._camera_counts)
-        self._focal_keys = sorted(self._focal_counts)
+        self._camera_labels = {}
+        for entry in full_entries:
+            record = entry["record"]
+            self._camera_labels.setdefault(
+                _camera_key(record), record.camera_label or "—"
+            )
+        self._camera_keys = sorted(
+            Counter(_camera_key(e["record"]) for e in full_entries),
+            key=lambda key: self._camera_labels.get(key, key),
+        )
+        self._focal_keys = sorted(
+            Counter(_focal_key(e["record"]) for e in full_entries)
+        )
         self._camera_index = {key: index for index, key in enumerate(self._camera_keys)}
         self._focal_index = {key: index for index, key in enumerate(self._focal_keys)}
-        for entry in self._entries:
-            entry["cam_bucket"] = self._camera_index[entry["record"].camera_label or "—"]
+        for entry in full_entries:
+            entry["cam_bucket"] = self._camera_index[_camera_key(entry["record"])]
             entry["focal_bucket"] = self._focal_index[_focal_key(entry["record"])]
-        self._compute_positions()
-        self._recenter_if_no_entry_in_view()
+        self._sync_session_spin()
+        self._entries = full_entries
         self._compute_structure()
-        self._sync_selection(set(self._by_path))
+        full_sessions = list(self._sessions)
+        full_gaps = list(self._gaps)
+        full_bursts = list(self._bursts)
+        self._session_choices = full_sessions
+        self._session_by_path = {}
+        for number, (first, last) in enumerate(full_sessions):
+            for entry in full_entries[first:last + 1]:
+                self._session_by_path[entry["path"]] = number
+        if self._selected_session is not None and not (
+            0 <= self._selected_session < len(full_sessions)
+        ):
+            self._selected_session = None
+        if self._selected_session is None:
+            self._session_numbers = list(range(1, len(full_sessions) + 1))
+        else:
+            selected = self._selected_session
+            first, last = full_sessions[selected]
+            self._entries = full_entries[first:last + 1]
+            self._sessions = [(0, len(self._entries) - 1)] if self._entries else []
+            self._gaps = [
+                (index - first, delta)
+                for index, delta in full_gaps
+                if first <= index < last
+            ]
+            self._bursts = [
+                (start - first, end - first)
+                for start, end in full_bursts
+                if first <= start and end <= last
+            ]
+            self._session_numbers = [selected + 1]
+        self._camera_counts = Counter(
+            _camera_key(e["record"]) for e in self._entries
+        )
+        self._focal_counts = Counter(_focal_key(e["record"]) for e in self._entries)
+        self._compute_positions()
+        if reset_view:
+            self.reset_view()
+        else:
+            self._recenter_if_no_entry_in_view()
+        if self._shared_selection and self._last_external_selection is not None:
+            self._apply_external_selection()
+        else:
+            self._sync_selection(self._active_known_paths())
         self._refresh_text()
+        self._refresh_base_controls()
+        self._refresh_session_controls()
         self._canvas.update()
 
     def _recenter_if_no_entry_in_view(self) -> None:
@@ -1043,15 +1466,12 @@ class PhotoTimelineView(QWidget):
         if run_start is not None and len(entries) - run_start >= 3:
             self._bursts.append((run_start, len(entries) - 1))
 
-    def _palette(self) -> tuple:
-        return _TIMELINE_PALETTES.get(self.palette_mode.currentData(), _TIMELINE_PALETTES["Spectral"])
-
     def _bucket(self, entry) -> int:
         mode = self.color_mode.currentData()
         if mode == "camera":
             if "cam_bucket" in entry:
                 return entry["cam_bucket"]
-            key = entry["record"].camera_label or "—"
+            key = _camera_key(entry["record"])
             if key in self._camera_index:
                 return self._camera_index[key]
             return self._camera_keys.index(key) if key in self._camera_keys else 0
@@ -1072,8 +1492,7 @@ class PhotoTimelineView(QWidget):
             return SEVERITY_COLORS.get(entry["severity"], "#9aa3b2")
         if mode == "gps":
             return "#4cc9f0" if entry["record"].has_gps else "#6b7280"
-        palette = self._palette()
-        return palette[self._bucket(entry) % len(palette)]
+        return _TIMELINE_PALETTE[self._bucket(entry) % len(_TIMELINE_PALETTE)]
 
     def draw_shape(self, painter: QPainter, x: float, y: float, entry, color: QColor, selected: bool) -> None:
         mode = self.color_mode.currentData()
@@ -1117,13 +1536,36 @@ class PhotoTimelineView(QWidget):
 
     def tooltip_of(self, entry) -> str:
         record = entry["record"]
-        moment = _fmt_local(entry["t"], "%d/%m/%Y %H:%M:%S")
+        moment = _entry_moment_text(entry)
         focal = record.focal_length_mm
         lines = [entry["path"], moment]
         lines.append("Appareil : " + (record.camera_label or "—"))
         lines.append("Focale : " + (f"{fr_number(focal, 1)} mm" if focal else "—"))
         lines.append("Statut : " + display_status_label(entry["status"]))
         return html.escape("\n".join(lines), quote=False)
+
+    def _mixed_view_html(self) -> str:
+        if not self._mixed_mode_active():
+            return ""
+        if self._is_aware_view():
+            label = "Vue : <b>Avec fuseau</b> (UTC)"
+        else:
+            label = "Vue : <b>Sans fuseau</b> (heure du boîtier)"
+        off_note = self._off_axis_note()
+        suffix = f" · <b>{off_note}</b>" if off_note else ""
+        return f"<span style='color:#f59e0b'>{label}{suffix}</span>"
+
+    def _mixed_view_text(self) -> str:
+        if not self._mixed_mode_active():
+            return ""
+        if self._is_aware_view():
+            text = "Vue : Avec fuseau (UTC)."
+        else:
+            text = "Vue : Sans fuseau (heure du boîtier)."
+        off_note = self._off_axis_note()
+        if off_note:
+            text += f" {off_note}."
+        return text
 
     def _refresh_text(self) -> None:
         entries = self._entries
@@ -1133,22 +1575,30 @@ class PhotoTimelineView(QWidget):
             else len(entries)
         )
         if not entries:
-            self.stats_label.setText("Aucune photographie datée dans la vue courante.")
+            text = "Aucune photographie datée dans la vue courante."
+            hint = self._mixed_view_text()
+            if hint:
+                text = f"{text} {hint}"
+            self.stats_label.setText(text)
             self.legend_label.setText("")
             self._refresh_dataset_label()
             return
-        span = entries[-1]["t"] - entries[0]["t"]
-        start = _fmt_local(entries[0]["t"], "%d/%m/%Y %H:%M")
-        end = _fmt_local(entries[-1]["t"], "%d/%m/%Y %H:%M")
         rejected = sum(1 for e in entries if e["status"] == "rejected")
         parts = [f"<b>{visible_count}</b> photo(s) affichée(s)"]
-        parts.append(f"<b>{len(self._sessions)}</b> session(s)")
+        if self._selected_session is not None:
+            parts.append(f"<b>Session {self._selected_session + 1}</b>")
+        else:
+            parts.append(f"<b>{len(self._sessions)}</b> session(s)")
         parts.append(f"<span style='color:#fca5a5'><b>{len(self._gaps)}</b> trou(s)</span>")
         parts.append(f"<span style='color:#fbbf24'><b>{len(self._bursts)}</b> rafale(s)</span>")
         parts.append(f"<span style='color:#fca5a5'><b>{rejected}</b> rejetée(s)</span>")
         if self._undated:
             parts.append(f"<span style='color:#f59e0b'><b>{len(self._undated)}</b> sans date</span>")
-        parts.append(f"{start} → {end} ({_fmt_span(span)})")
+        if self._mixed_mode_active():
+            parts.append(self._mixed_view_html())
+        parts.append(
+            _fmt_time_span(entries[0]["t"], entries[-1]["t"], aware=self._is_aware_view())
+        )
         self.stats_label.setText(" · ".join(parts))
         mode = self.color_mode.currentData()
         chips = []
@@ -1164,16 +1614,25 @@ class PhotoTimelineView(QWidget):
         elif mode == "gps":
             chips = [("GPS présent", "#4cc9f0"), ("Sans GPS", "#6b7280")]
         elif mode == "camera":
-            palette = self._palette()
-            for index, name in enumerate(self._camera_keys):
-                count = self._camera_counts.get(name, 0)
-                chips.append((f"{name} ({count})", palette[index % len(palette)]))
+            for index, key in enumerate(self._camera_keys):
+                count = self._camera_counts.get(key, 0)
+                if count == 0:
+                    continue
+                name = self._camera_labels.get(key, key)
+                chips.append((
+                    f"{name} ({count})",
+                    _TIMELINE_PALETTE[index % len(_TIMELINE_PALETTE)],
+                ))
         elif mode == "focal":
-            palette = self._palette()
             for index, value in enumerate(self._focal_keys):
                 count = self._focal_counts.get(value, 0)
+                if count == 0:
+                    continue
                 label = f"{fr_number(value, 1)} mm ({count})" if value else f"inconnue ({count})"
-                chips.append((label, palette[index % len(palette)]))
+                chips.append((
+                    label,
+                    _TIMELINE_PALETTE[index % len(_TIMELINE_PALETTE)],
+                ))
         self.legend_label.setText(
             " &nbsp; ".join(
                 f"<span style='color:{html.escape(str(color), quote=True)}'>■</span> "
@@ -1220,9 +1679,15 @@ class PhotoTimelineView(QWidget):
     def set_selected_paths(self, paths: Iterable[str]) -> None:
         """Applique une sélection externe silencieuse (sous-ensemble affichable).
 
-        Seules les photographies datées, présentes dans le proxy courant et non
-        masquées par « Masquer rejetées » sont retenues ; aucun signal n'est émis.
+        Seules les photographies datées de la base affichée, présentes dans le
+        proxy courant et non masquées par « Masquer rejetées » sont retenues ;
+        aucun signal n'est émis. La sélection externe est mémorisée pour être
+        réappliquée lors d'un changement de base.
         """
+        self._last_external_selection = tuple(paths)
+        self._apply_external_selection()
+
+    def _apply_external_selection(self) -> None:
         available = {e["path"] for e in self._entries}
         if self._hide_rejected:
             available = {
@@ -1230,7 +1695,9 @@ class PhotoTimelineView(QWidget):
                 for path in available
                 if self._by_path.get(path, {}).get("status") != "rejected"
             }
-        selection = {path for path in paths if path in available}
+        selection = {
+            path for path in (self._last_external_selection or ()) if path in available
+        }
         if selection != self._selection:
             self._selection = selection
             self._canvas.update()
@@ -1245,12 +1712,34 @@ class PhotoTimelineView(QWidget):
     def select_path(self, path: str) -> bool:
         """Sélectionne et centre une photographie datée sur la frise.
 
-        Révèle automatiquement la photo si « Masquer rejetées » la masque.
-        Retourne False si le chemin est inconnu ou sans date.
+        Bascule sur la base temporelle de la photographie si nécessaire et, si
+        une session unique est affichée, sur la session contenant la photo (le
+        zoom est alors réinitialisé). Révèle automatiquement la photo si
+        « Masquer rejetées » la masque. Retourne False si le chemin est inconnu
+        ou sans date.
         """
         entry = self._by_path.get(path)
         if entry is None or entry.get("t") is None:
             return False
+        base = entry.get("base")
+        if base != self._active_base:
+            self._active_base = base
+            self._selected_session = None
+            self._rebuild_active_entries(reset_view=True)
+            entry = self._by_path.get(path)
+            if entry is None or entry.get("t") is None:
+                return False
+        target_session = self._session_by_path.get(path)
+        if (
+            self._selected_session is not None
+            and target_session is not None
+            and target_session != self._selected_session
+        ):
+            self._selected_session = target_session
+            self._rebuild_active_entries(reset_view=True)
+            entry = self._by_path.get(path)
+            if entry is None or entry.get("t") is None:
+                return False
         if self._hide_rejected and entry.get("status") == "rejected":
             self.hide_rejected_check.setChecked(False)
         self._selection = {path}
@@ -1327,6 +1816,7 @@ class PhotoTimelineView(QWidget):
 
     def clear_selection(self) -> None:
         self._selection = set()
+        self._last_external_selection = None
         self._canvas.update()
 
     def show_context_menu(self, index: int, global_position) -> None:

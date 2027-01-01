@@ -141,6 +141,33 @@ class TestBuildDetailHtml:
         assert f'<b><span style="color:{SEVERITY_COLORS["avertissement"]};">1/10\u00a0s</span></b>' in html
         assert f'<b><span style="color:{SEVERITY_COLORS["avertissement"]};">ISO\u00a03200</span></b>' in html
 
+    def test_flash_state_in_exposure_line_and_highlight(self) -> None:
+        fired = make_photo("a.jpg", flash_fired=True)
+        findings = (
+            make_finding(
+                "flash_fired",
+                Severity.INFORMATION,
+                ("a.jpg",),
+                message="Flash déclenché lors de la prise de vue.",
+            ),
+        )
+        html = build_detail_html("a.jpg", fired, findings)
+        assert (
+            f'<b><span style="color:{SEVERITY_COLORS["information"]};">'
+            "Flash déclenché</span></b>"
+        ) in html
+        assert "Flash déclenché" in build_detail_html("a.jpg", fired, ())
+
+        not_fired = make_photo("b.jpg", flash_fired=False)
+        html_not_fired = build_detail_html("b.jpg", not_fired, ())
+        assert (
+            f'<span style="color:{MUTED_COLOR};">Flash non déclenché</span>'
+            in html_not_fired
+        )
+
+        unknown = make_photo("c.jpg", flash_fired=None)
+        assert "Flash" not in build_detail_html("c.jpg", unknown, ())
+
     def test_exposure_ignores_invalid_values(self) -> None:
         photo = make_photo(
             "a.jpg",

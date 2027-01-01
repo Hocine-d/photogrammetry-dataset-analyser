@@ -65,12 +65,16 @@ du contrôle, au même titre que `File`.
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import math
 import os
+import queue
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -78,9 +82,11 @@ from typing import TYPE_CHECKING, Any, TextIO
 
 from core.exceptions import ExifToolError, ExifToolTimeoutError
 from core.models import ExifEditSummary, GpsData, GpsState, camera_display_label
+from core.parallelism import resolve_worker_plan
 from core.paths import extended_path
 from readers.exiftool_client import ExifToolClient, StayOpenResult
-from readers.exiftool_reader import _parse_gps
+from readers.exiftool_pool import ExifToolReadPool
+from readers.exiftool_reader import _parse_gps, read_json_via_session
 from readers.file_fingerprint import compute_integrity_fingerprint, fsync_directory
 from services.dataset_preparer import resolve_subdir
 from services.file_operations import ensure_directory
@@ -158,7 +164,8 @@ STRIP_ALL_CONFIRMATION = "SUPPRIMER"
 _POSITION_TAGS = frozenset({"GPSLatitude", "GPSLongitude", "GPSAltitude"})
 
 #: Tags de localisation dont le nom ne commence PAS par « GPS » (XMP drone).
-_LOCATION_TAGS_WITHOUT_GPS_PREFIX = frozenset({"AbsoluteAltitude", "RelativeAltitude"})
+#: Tags de localisation sans préfixe GPS (comparés en casse repliée).
+_LOCATION_TAGS_WITHOUT_GPS_PREFIX = frozenset({"absolutealtitude", "relativealtitude"})
 
 #: Tags GPS du namespace XMP-exif, énumérés explicitement. La garantie vient
 #: de la vérification exhaustive, pas de l'exhaustivité de cette liste.
@@ -338,7 +345,8 @@ def _preferred(values_by_family: Mapping[str, str]) -> str | None:
 
 
 def _is_location_tag(name: str) -> bool:
-    return name.upper().startswith("GPS") or name in _LOCATION_TAGS_WITHOUT_GPS_PREFIX
+    folded = name.casefold()
+    return folded.startswith("gps") or folded in _LOCATION_TAGS_WITHOUT_GPS_PREFIX
 
 
 def _stderr_notes(stderr: str) -> tuple[str, str]:
@@ -548,30 +556,138 @@ def _write_supported_files(source: Path, extensions: frozenset[str]) -> tuple[li
     return supported, unsupported
 
 
-def _read_json_in_batches(
-    client: ExifToolClient,
-    paths: Sequence[Path],
-    extra_args: Sequence[str],
-    cancel_check: Callable[[], bool] | None = None,
-) -> list[Any]:
-    """Lit ExifTool par lots avec annulation coopérative entre lots.
+def _make_pool_batch_reader(
+    batch: list[Path],
+    extra_tuple: tuple[str, ...],
+    timeout_seconds: float,
+    cancel_check: Callable[[], bool] | None,
+) -> Callable[[Any], list[Any]]:
+    def run(session: Any) -> list[Any]:
+        return read_json_via_session(
+            session,
+            batch,
+            extra_tuple,
+            timeout_seconds=timeout_seconds,
+            cancel_check=cancel_check,
+        )
 
-    Utilise ``client.batch_size`` (défaut 200, min. 1) et retourne les lots
-    déjà lus si ``cancel_check`` devient vrai.
-    """
+    return run
+
+
+def _read_chunk_size(client: ExifToolClient) -> int:
     raw_batch = getattr(client, "batch_size", None)
-    batch_size = (
+    return (
         max(1, raw_batch)
         if isinstance(raw_batch, int) and not isinstance(raw_batch, bool)
         else 200
     )
-    payload: list[Any] = []
-    for start in range(0, len(paths), batch_size):
-        if cancel_check is not None and cancel_check():
-            break
-        batch = list(paths[start : start + batch_size])
-        payload.extend(client.read_json_batch(batch, extra_args=list(extra_args)))
-    return payload
+
+
+def _pool_session_timeout(config: Mapping[str, object]) -> float:
+    exif_section = config.get("exiftool")
+    raw = (
+        exif_section.get("stay_open_timeout_seconds")
+        if isinstance(exif_section, Mapping)
+        else None
+    )
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw)
+    return 30.0
+
+
+def _iter_json_batches_ordered(
+    client: ExifToolClient,
+    paths: Sequence[Path],
+    extra_args: Sequence[str],
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    max_workers: int = 1,
+    timeout_seconds: float = 30.0,
+) -> Iterator[tuple[list[Path], list[Any]]]:
+    """Lit ExifTool par lots et livre ``(chemins_du_lot, payload)`` dans l'ordre des lots.
+
+    - ``max_workers <= 1`` (ou client sans ``stay_open``) : lectures séquentielles
+      directes via ``client.read_json_batch`` ;
+    - ``max_workers > 1`` : pool de processus ``-stay_open`` persistants, lecture
+      parallèle et remise **ordonnée** au thread appelant, avec fenêtre bornée de
+      ``2 * max_workers`` lots en vol (mémoire bornée) et annulation sondée toutes
+      les 0,2 s. Les exceptions ExifTool d'un lot sont levées sur le thread
+      appelant à la position du lot correspondant.
+    """
+    total = len(paths)
+    if total == 0:
+        return
+    batch_size = _read_chunk_size(client)
+    chunks = [
+        list(paths[start : start + batch_size])
+        for start in range(0, total, batch_size)
+    ]
+    extra_tuple = tuple(extra_args)
+    workers = max(1, min(int(max_workers), len(chunks)))
+
+    if workers == 1 or not hasattr(client, "stay_open"):
+        for batch in chunks:
+            if cancel_check is not None and cancel_check():
+                return
+            yield batch, client.read_json_batch(batch, extra_args=list(extra_tuple))
+        return
+
+    window = max(2, 2 * workers)
+    futures: dict[int, Future[list[Any]]] = {}
+    next_submit = 0
+    next_yield = 0
+
+    def is_cancelled() -> bool:
+        return cancel_check is not None and cancel_check()
+
+    recycle_tasks = max(50, 20_000 // batch_size)
+    with ExifToolReadPool.from_client(
+        client,
+        workers,
+        timeout_seconds=timeout_seconds,
+        recycle_after_tasks=recycle_tasks,
+    ) as pool:
+        try:
+            while next_yield < len(chunks):
+                while (
+                    next_submit < len(chunks)
+                    and next_submit - next_yield < window
+                    and not is_cancelled()
+                ):
+                    current_batch = list(chunks[next_submit])
+                    fut = pool.submit(
+                        _make_pool_batch_reader(
+                            current_batch,
+                            extra_tuple,
+                            timeout_seconds,
+                            cancel_check,
+                        )
+                    )
+                    futures[next_submit] = fut
+                    next_submit += 1
+
+                if next_yield >= next_submit or is_cancelled():
+                    return
+
+                target = futures[next_yield]
+                if not target.done():
+                    alive = [f for f in futures.values() if not f.done()]
+                    if alive:
+                        wait(alive, timeout=0.2, return_when=FIRST_COMPLETED)
+                    if not target.done():
+                        continue
+
+                payload = target.result()
+                futures.pop(next_yield, None)
+                next_yield += 1
+                yield chunks[next_yield - 1], payload
+        finally:
+            # Les futures non commencés sont annulés par pool.close().
+            for fut in futures.values():
+                fut.cancel()
+
+
+
 
 
 def _index_by_source(payload: Sequence[Any]) -> dict[str, dict]:
@@ -633,24 +749,34 @@ def _read_gps_presence(
     client: ExifToolClient,
     paths: Sequence[Path],
     cancel_check: Callable[[], bool] | None = None,
+    *,
+    max_workers: int = 1,
+    timeout_seconds: float = 30.0,
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
     """Retourne les présences GPS connues et les erreurs de lecture distinctes."""
     result: dict[str, tuple[str, ...]] = {}
     errors: dict[str, str] = {}
     if not paths:
         return result, errors
-    payload = _read_json_in_batches(client, paths, _GPS_SCAN_ARGS, cancel_check=cancel_check)
-    by_source = _index_by_source(payload)
-    for path in paths:
-        obj = by_source.get(os.path.normcase(os.path.normpath(str(path))))
-        if obj is None:
-            errors[path.name] = "aucune réponse d'ExifTool pour ce fichier"
-            continue
-        error = _object_read_error(obj)
-        if error:
-            errors[path.name] = error
-            continue
-        result[path.name] = _location_tags_in(obj)
+    for batch, chunk_payload in _iter_json_batches_ordered(
+        client,
+        paths,
+        _GPS_SCAN_ARGS,
+        cancel_check,
+        max_workers=max_workers,
+        timeout_seconds=timeout_seconds,
+    ):
+        by_source = _index_by_source(chunk_payload)
+        for path in batch:
+            obj = by_source.get(os.path.normcase(os.path.normpath(str(path))))
+            if obj is None:
+                errors[path.name] = "aucune réponse d'ExifTool pour ce fichier"
+                continue
+            error = _object_read_error(obj)
+            if error:
+                errors[path.name] = error
+                continue
+            result[path.name] = _location_tags_in(obj)
     return result, errors
 
 
@@ -658,38 +784,48 @@ def _read_icc_presence(
     client: ExifToolClient,
     paths: Sequence[Path],
     cancel_check: Callable[[], bool] | None = None,
+    *,
+    max_workers: int = 1,
+    timeout_seconds: float = 30.0,
 ) -> tuple[dict[str, bool], dict[str, str]]:
     """Retourne les présences ICC connues et les erreurs de lecture distinctes."""
     result: dict[str, bool] = {}
     errors: dict[str, str] = {}
     if not paths:
         return result, errors
-    payload = _read_json_in_batches(client, paths, _ICC_SCAN_ARGS, cancel_check=cancel_check)
-    by_source = _index_by_source(payload)
-    for path in paths:
-        obj = by_source.get(os.path.normcase(os.path.normpath(str(path))))
-        if obj is None:
-            errors[path.name] = "aucune réponse d'ExifTool pour ce fichier"
-            continue
-        error = _object_read_error(obj)
-        if error:
-            errors[path.name] = error
-            continue
-        present = False
-        for key, value in obj.items():
-            group, name = _split_group(key)
-            if name in ("SourceFile", "Error", "Warning") or _is_missing(value):
+    for batch, chunk_payload in _iter_json_batches_ordered(
+        client,
+        paths,
+        _ICC_SCAN_ARGS,
+        cancel_check,
+        max_workers=max_workers,
+        timeout_seconds=timeout_seconds,
+    ):
+        by_source = _index_by_source(chunk_payload)
+        for path in batch:
+            obj = by_source.get(os.path.normcase(os.path.normpath(str(path))))
+            if obj is None:
+                errors[path.name] = "aucune réponse d'ExifTool pour ce fichier"
                 continue
-            if (group or "").upper().startswith("ICC"):
-                present = True
-                break
-        result[path.name] = present
+            error = _object_read_error(obj)
+            if error:
+                errors[path.name] = error
+                continue
+            present = False
+            for key, value in obj.items():
+                group, name = _split_group(key)
+                if name in ("SourceFile", "Error", "Warning") or _is_missing(value):
+                    continue
+                if (group or "").upper().startswith("ICC"):
+                    present = True
+                    break
+            result[path.name] = present
     return result, errors
 
 
-def _verify_gps_removal(client: ExifToolClient, path: Path) -> _Verification:
-    """Vérifie la suppression GPS sur l'objet correspondant exactement au fichier."""
-    payload = client.read_json_batch([path], extra_args=list(_GPS_SCAN_ARGS))
+def _verification_gps_from_payload(
+    payload: Sequence[Any], path: Path
+) -> _Verification:
     obj = _index_by_source(payload).get(
         os.path.normcase(os.path.normpath(str(path)))
     )
@@ -704,14 +840,9 @@ def _verify_gps_removal(client: ExifToolClient, path: Path) -> _Verification:
     )
 
 
-def _verify_metadata_removal(client: ExifToolClient, path: Path) -> _Verification:
-    """Vérification après suppression des métadonnées : tout est relu.
-
-    Seules les familles descriptives comptent comme résiduelles ; le profil
-    ICC est relevé à part pour être comparé à son état d'avant l'écriture.
-    Une réponse sans ``SourceFile`` correspondant est une erreur de lecture.
-    """
-    payload = client.read_json_batch([path], extra_args=list(_METADATA_SCAN_ARGS))
+def _verification_metadata_from_payload(
+    payload: Sequence[Any], path: Path
+) -> _Verification:
     obj = _index_by_source(payload).get(
         os.path.normcase(os.path.normpath(str(path)))
     )
@@ -744,12 +875,79 @@ def _verify_metadata_removal(client: ExifToolClient, path: Path) -> _Verificatio
     )
 
 
-class _StayOpenSession:
-    """Session d'écriture -stay_open avec relance unique."""
+def _verify_gps_removal(client: ExifToolClient, path: Path) -> _Verification:
+    """Vérifie la suppression GPS sur l'objet correspondant exactement au fichier."""
+    payload = client.read_json_batch([path], extra_args=list(_GPS_SCAN_ARGS))
+    return _verification_gps_from_payload(payload, path)
 
-    def __init__(self, client: ExifToolClient, cancel_check: Callable[[], bool]) -> None:
+
+def _verify_metadata_removal(client: ExifToolClient, path: Path) -> _Verification:
+    """Vérification après suppression des métadonnées : tout est relu.
+
+    Seules les familles descriptives comptent comme résiduelles ; le profil
+    ICC est relevé à part pour être comparé à son état d'avant l'écriture.
+    Une réponse sans ``SourceFile`` correspondant est une erreur de lecture.
+    """
+    payload = client.read_json_batch([path], extra_args=list(_METADATA_SCAN_ARGS))
+    return _verification_metadata_from_payload(payload, path)
+
+
+def _verify_on_session(
+    session: Any, path: Path, *, is_gps: bool
+) -> _Verification:
+    """Vérifie sur une session ``-stay_open`` persistante (aucun nouveau processus).
+
+    Le canal ``stderr`` de lecture contient le compte récapitulatif ExifTool et
+    n'est pas interprété : seule la réponse JSON (``SourceFile``, ``Error`` et
+    tags résiduels) fait foi, comme dans ``_verify_gps_removal`` et
+    ``_verify_metadata_removal``.
+    """
+    scan_args = list(_GPS_SCAN_ARGS if is_gps else _METADATA_SCAN_ARGS)
+    result = session.execute(
+        ["-charset", "filename=utf8", "-json", "-n", *scan_args, str(path)]
+    )
+    raw = (result.output or "").strip()
+    try:
+        payload = json.loads(raw) if raw else None
+    except json.JSONDecodeError as exc:
+        raise ExifToolError(
+            f"Réponse JSON de vérification illisible : {exc}"
+        ) from exc
+    if not isinstance(payload, list):
+        raise ExifToolError("Réponse JSON de vérification inattendue (non liste).")
+    if is_gps:
+        return _verification_gps_from_payload(payload, path)
+    return _verification_metadata_from_payload(payload, path)
+
+
+class _RestartBudget:
+    """Budget de relances après timeout/crash partagé entre workers d'une opération."""
+
+    def __init__(self, limit: int = 1) -> None:
+        self.limit = limit
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def consume(self) -> bool:
+        with self._lock:
+            if self.used >= self.limit:
+                return False
+            self.used += 1
+            return True
+
+
+class _StayOpenSession:
+    """Session d'écriture -stay_open avec relance unique (ou budget partagé)."""
+
+    def __init__(
+        self,
+        client: ExifToolClient,
+        cancel_check: Callable[[], bool],
+        restart_budget: _RestartBudget | None = None,
+    ) -> None:
         self._client = client
         self._cancel = cancel_check
+        self._restart_budget = restart_budget
         self._process = client.stay_open()
         self.restarts_used = 0
 
@@ -776,10 +974,18 @@ class _StayOpenSession:
     def restart_after_timeout(self) -> bool:
         if self._cancel():
             return False
-        if self.restarts_used >= 1:
-            LOGGER.error("Relance unique déjà consommée : arrêt propre de l'opération")
-            return False
-        self.restarts_used += 1
+        if self._restart_budget is not None:
+            if not self._restart_budget.consume():
+                LOGGER.error(
+                    "Relance unique déjà consommée : arrêt propre de l'opération"
+                )
+                return False
+            self.restarts_used += 1
+        else:
+            if self.restarts_used >= 1:
+                LOGGER.error("Relance unique déjà consommée : arrêt propre de l'opération")
+                return False
+            self.restarts_used += 1
         try:
             self._process.stop()
         except ExifToolError as exc:
@@ -831,13 +1037,17 @@ def _write_and_verify(
     verify: Callable[[ExifToolClient, Path], _Verification],
     residual_result: str = RESULT_OTHER,
     icc_before: bool | None = None,
+    *,
+    session_verify: bool = False,
 ) -> tuple[str, str]:
     """Écrit, puis vérifie l'EFFET avant de lire le TEXTE.
 
     Ordre des constats : but non atteint (résidus), échec de relecture,
     invariant de rendu violé (profil ICC perdu), erreur d'écriture.
     ``stderr`` n'explique qu'un échec constaté, ou annote une réussite.
-    Propage ``ExifToolTimeoutError`` (écriture ou relecture).
+    Propage ``ExifToolTimeoutError`` (écriture ou relecture). Si
+    ``session_verify`` est vrai, la vérification est relue sur le même processus
+    ``-stay_open`` (aucun nouveau processus lancé pour relecture).
     """
     try:
         result = session.execute(
@@ -850,7 +1060,13 @@ def _write_and_verify(
 
     errors, notes = _stderr_notes(result.stderr or "")
     try:
-        verification = verify(client, path)
+        verification = (
+            _verify_on_session(
+                session, path, is_gps=(verify is _verify_gps_removal)
+            )
+            if session_verify
+            else verify(client, path)
+        )
     except ExifToolTimeoutError:
         raise
     except (ExifToolError, OSError) as exc:
@@ -973,6 +1189,9 @@ def _read_gps_details(
     client: ExifToolClient,
     paths: Sequence[Path],
     cancel_check: Callable[[], bool] | None = None,
+    *,
+    max_workers: int = 1,
+    timeout_seconds: float = 30.0,
 ) -> dict[str, _GpsReading]:
     """Lit les métadonnées GPS par lots (clé = ``path.name``).
 
@@ -982,9 +1201,25 @@ def _read_gps_details(
     result: dict[str, _GpsReading] = {}
     if not paths:
         return result
-    payload = _read_json_in_batches(client, paths, _GPS_READ_ARGS, cancel_check=cancel_check)
+    for batch, chunk_payload in _iter_json_batches_ordered(
+        client,
+        paths,
+        _GPS_READ_ARGS,
+        cancel_check,
+        max_workers=max_workers,
+        timeout_seconds=timeout_seconds,
+    ):
+        _fill_gps_details_from_chunk(batch, chunk_payload, result)
+    return result
+
+
+def _fill_gps_details_from_chunk(
+    batch: Sequence[Path],
+    payload: Sequence[Any],
+    result: dict[str, _GpsReading],
+) -> None:
     by_source = _index_by_source(payload)
-    for path in paths:
+    for path in batch:
         obj = by_source.get(os.path.normcase(os.path.normpath(str(path))))
         if obj is None:
             result[path.name] = _failed_reading("aucune réponse d'ExifTool pour ce fichier")
@@ -1034,7 +1269,6 @@ def _read_gps_details(
             source="+".join(sorted(families_with_position)),
             present=bool(merged), camera=camera, error=error, warning=warning,
         )
-    return result
 
 
 def _gps_row(dataset: str, exported_at: str, path: Path, reading: _GpsReading) -> list[str]:
@@ -1240,7 +1474,14 @@ def export_gps(
         if candidates and not cancel():
             _emit(callbacks, "on_progress", done, total, "lecture des métadonnées GPS…")
             try:
-                readings = _read_gps_details(client, candidates, cancel_check=cancel)
+                plan = resolve_worker_plan(config)
+                readings = _read_gps_details(
+                    client,
+                    candidates,
+                    cancel_check=cancel,
+                    max_workers=plan.exif_workers,
+                    timeout_seconds=_pool_session_timeout(config),
+                )
             except ExifToolTimeoutError as exc:
                 read_error = f"timeout de lecture ExifTool : {exc}"
             except (ExifToolError, OSError) as exc:
@@ -1389,6 +1630,79 @@ def _fingerprint_after_write(path: Path, operation: str) -> str:
     return digest
 
 
+@dataclass(frozen=True, slots=True)
+class _StripFileResult:
+    """Résultat de traitement d'un fichier productif (journal + signal éventuel)."""
+
+    row: dict[str, str]
+    fatal_kind: str = ""  # "" | "cancelled" | "timeout_restart_failed" | "crash_restart_failed"
+
+
+def _close_all_sessions(sessions: Sequence[_StayOpenSession]) -> None:
+    """Ferme toutes les sessions, puis relève la première erreur rencontrée."""
+    first_error: BaseException | None = None
+    for session in sessions:
+        try:
+            session.close()
+        except BaseException as exc:  # noqa: BLE001 — fermeture exhaustive
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
+def _process_strip_file(
+    session: _StayOpenSession,
+    client: ExifToolClient,
+    path: Path,
+    *,
+    operation: str,
+    write_args: Sequence[str],
+    verify: Callable[[ExifToolClient, Path], _Verification],
+    residual_result: str,
+    icc_before: bool | None,
+    cancel: Callable[[], bool],
+) -> _StripFileResult:
+    """Écrit, vérifie sur la même session ``-stay_open``, empreinte et relance bornée.
+
+    Exécuté uniquement par le worker propriétaire de ``session`` (aucune session
+    n'est partagée entre threads). Ne touche ni au journal CSV ni aux callbacks.
+    """
+    before = _fingerprint_before_write(path, operation)
+    try:
+        result, error = _write_and_verify(
+            session, client, path, write_args, verify, residual_result,
+            icc_before=icc_before, session_verify=True,
+        )
+    except ExifToolTimeoutError:
+        after = _fingerprint_after_write(path, operation)
+        row = {
+            "timestamp": _timestamp(), "relative_path": path.name,
+            "operation": operation,
+            "fingerprint_before": before, "fingerprint_after": after,
+            "operation_result": RESULT_IO, "operation_error": "exiftool_timeout",
+        }
+        if cancel():
+            return _StripFileResult(row, fatal_kind="cancelled")
+        if not session.restart_after_timeout():
+            return _StripFileResult(row, fatal_kind="timeout_restart_failed")
+        return _StripFileResult(row)
+
+    after = _fingerprint_after_write(path, operation)
+    row = {
+        "timestamp": _timestamp(), "relative_path": path.name,
+        "operation": operation,
+        "fingerprint_before": before, "fingerprint_after": after,
+        "operation_result": result, "operation_error": error,
+    }
+    if result == RESULT_OTHER and not session.is_running:
+        if cancel():
+            return _StripFileResult(row, fatal_kind="cancelled")
+        if not session.ensure_alive_or_restart():
+            return _StripFileResult(row, fatal_kind="crash_restart_failed")
+    return _StripFileResult(row)
+
+
 def _strip_operation(
     source: Path,
     config: Mapping[str, object],
@@ -1399,17 +1713,23 @@ def _strip_operation(
     cancel_check: Callable[[], bool] | None,
     callbacks: ExifEditCallbacks | None,
 ) -> ExifEditSummary:
-    """Cœur commun de strip_gps et strip_all : -stay_open, traçabilité.
+    """Cœur commun de strip_gps et strip_all : sessions -stay_open et traçabilité.
 
-    Un seul passage d'écriture par fichier, puis une relecture de contrôle.
-    La lecture préalable (présence GPS, ou présence du profil ICC) est faite
-    APRÈS le démarrage de la session et dans le bloc protégé : ExifTool absent
-    produit le même comportement pour les deux opérations. Une erreur ou une
-    omission par fichier produit ``failed_io`` sans écriture ; les autres
-    fichiers continuent.
+    - la vérification post-écriture est relue sur le même processus ``-stay_open``
+      (aucun processus ExifTool lancé par fichier pour vérifier) ;
+    - ``exiftool.write_workers`` / ``analysis.max_workers`` bornent le nombre de
+      sessions d'écriture parallèles (``None`` = auto selon les cœurs physiques) ;
+    - un seul thread (l'appelant) écrit le journal CSV (``append`` + ``fsync``) et
+      émet les callbacks ; chaque fichier réellement traité produit exactement
+      une ligne de journal ;
+    - budget global de relance unique après timeout/crash partagé entre sessions :
+      une seconde relance impossible arrête proprement l'opération avec
+      ``global_error`` et ``unprocessed_files`` exacts.
     """
     source = Path(source)
     cancel = cancel_check or (lambda: False)
+    plan = resolve_worker_plan(config)
+    timeout_s = _pool_session_timeout(config)
     prep_dir = _prep_dir(source, config)
     ensure_directory(prep_dir)
     mapping_file = _resolve_journal_path(prep_dir)
@@ -1421,7 +1741,7 @@ def _strip_operation(
     pre_read_errors: dict[str, str] = {}
     journal = _MappingJournal(mapping_file)
     journal.open()
-    session: _StayOpenSession | None = None
+    sessions: list[_StayOpenSession] = []
     if operation == "strip_gps":
         verify = _verify_gps_removal
         residual_result = RESULT_RESIDUAL_GPS
@@ -1430,9 +1750,11 @@ def _strip_operation(
         residual_result = RESULT_OTHER
     stopped = False
     global_error = ""
+    restart_budget = _RestartBudget(limit=1)
     try:
-        session = _StayOpenSession(client, cancel)
-        if not session.start():
+        primary = _StayOpenSession(client, cancel, restart_budget=restart_budget)
+        sessions.append(primary)
+        if not primary.start():
             global_error = "ExifTool indisponible : opération annulée"
             _emit(callbacks, "on_error", global_error)
             return _summary(
@@ -1446,11 +1768,19 @@ def _strip_operation(
         try:
             if operation == "strip_gps":
                 gps_tags_by_file, pre_read_errors = _read_gps_presence(
-                    client, supported, cancel_check=cancel
+                    client,
+                    supported,
+                    cancel_check=cancel,
+                    max_workers=plan.exif_workers,
+                    timeout_seconds=timeout_s,
                 )
             else:
                 icc_by_file, pre_read_errors = _read_icc_presence(
-                    client, supported, cancel_check=cancel
+                    client,
+                    supported,
+                    cancel_check=cancel,
+                    max_workers=plan.exif_workers,
+                    timeout_seconds=timeout_s,
                 )
         except (ExifToolError, ExifToolTimeoutError, OSError) as exc:
             message = f"Lecture préalable impossible : {exc}"
@@ -1470,24 +1800,32 @@ def _strip_operation(
         if not stopped:
             total = len(supported) + len(unsupported)
             done = 0
-            for path in unsupported:
-                row = {
-                    "timestamp": _timestamp(), "relative_path": path.name,
-                    "operation": operation,
-                    "fingerprint_before": "", "fingerprint_after": "",
-                    "operation_result": RESULT_UNSUPPORTED,
-                    "operation_error": "format non supporté en écriture",
-                }
+
+            def record_row(row: dict[str, str]) -> None:
+                nonlocal done
+                name = row["relative_path"]
+                result = row["operation_result"]
+                error = row["operation_error"]
                 rows.append(row)
                 journal.append(row)
-                _emit(callbacks, "on_file_processed", path.name, RESULT_UNSUPPORTED, row["operation_error"])
+                if (
+                    result.startswith("failed_")
+                    and row["fingerprint_before"]
+                    and row["fingerprint_after"]
+                    and row["fingerprint_before"] != row["fingerprint_after"]
+                ):
+                    LOGGER.warning(
+                        "%s : %s a été modifié malgré l'échec signalé (%s) — "
+                        "l'analyse doit être relancée.",
+                        operation, name, result,
+                    )
+                _emit(callbacks, "on_file_processed", name, result, error)
+                if result.startswith("failed_"):
+                    _emit(callbacks, "on_error", f"{name} : {error or result}")
                 done += 1
-                _emit(callbacks, "on_progress", done, total, path.name)
-            for path in supported:
-                if cancel():
-                    stopped = True
-                    LOGGER.warning("%s annulée entre deux fichiers", operation)
-                    break
+                _emit(callbacks, "on_progress", done, total, name)
+
+            def immediate_row_for(pos: int, path: Path) -> dict[str, str] | None:
                 gps_tags = (
                     gps_tags_by_file.get(path.name)
                     if operation == "strip_gps"
@@ -1506,98 +1844,251 @@ def _strip_operation(
                         pre_read_error = "état ICC indéterminé"
                 if pre_read_error is not None:
                     error = f"lecture préalable impossible : {pre_read_error}"[:200]
-                    row = {
+                    return {
                         "timestamp": _timestamp(), "relative_path": path.name,
                         "operation": operation,
                         "fingerprint_before": "", "fingerprint_after": "",
                         "operation_result": RESULT_IO, "operation_error": error,
                     }
-                    rows.append(row)
-                    journal.append(row)
-                    _emit(callbacks, "on_file_processed", path.name, RESULT_IO, error)
-                    _emit(callbacks, "on_error", f"{path.name} : {error}")
-                    done += 1
-                    _emit(callbacks, "on_progress", done, total, path.name)
-                    continue
                 if operation == "strip_gps" and not gps_tags:
-                    row = {
+                    return {
                         "timestamp": _timestamp(), "relative_path": path.name,
                         "operation": operation,
                         "fingerprint_before": "", "fingerprint_after": "",
                         "operation_result": RESULT_NO_GPS, "operation_error": "",
                     }
-                    rows.append(row)
-                    journal.append(row)
-                    _emit(callbacks, "on_file_processed", path.name, RESULT_NO_GPS, "")
-                    done += 1
-                    _emit(callbacks, "on_progress", done, total, path.name)
-                    continue
-                before = _fingerprint_before_write(path, operation)
-                result, error = RESULT_DONE, ""
-                try:
-                    result, error = _write_and_verify(
-                        session, client, path, write_args, verify, residual_result,
-                        icc_before=icc_before,
-                    )
-                except ExifToolTimeoutError:
-                    after = _fingerprint_after_write(path, operation)
-                    row = {
-                        "timestamp": _timestamp(), "relative_path": path.name,
-                        "operation": operation,
-                        "fingerprint_before": before, "fingerprint_after": after,
-                        "operation_result": RESULT_IO, "operation_error": "exiftool_timeout",
-                    }
-                    rows.append(row)
-                    journal.append(row)
-                    _emit(callbacks, "on_file_processed", path.name, RESULT_IO, "exiftool_timeout")
-                    _emit(callbacks, "on_error", f"Timeout d'écriture ExifTool sur {path.name}")
-                    done += 1
-                    _emit(callbacks, "on_progress", done, total, path.name)
-                    if cancel():
-                        stopped = True
-                        break
-                    if not session.restart_after_timeout():
-                        global_error = (
-                            "ExifTool n'a pas pu être relancé après un timeout ; "
-                            "opération interrompue."
-                        )
-                        stopped = True
-                        break
-                    continue
-                after = _fingerprint_after_write(path, operation)
-                if result.startswith("failed_") and before and after and before != after:
-                    LOGGER.warning(
-                        "%s : %s a été modifié malgré l'échec signalé (%s) — "
-                        "l'analyse doit être relancée.", operation, path.name, result,
-                    )
-                row = {
+                del icc_before, pos
+                return None
+
+            def icc_for(path: Path) -> bool | None:
+                return (
+                    icc_by_file.get(path.name)
+                    if operation == "strip_all"
+                    else None
+                )
+
+            def fatal_message_for(kind: str) -> str:
+                return (
+                    "ExifTool n'a pas pu être relancé après un timeout ; "
+                    "opération interrompue."
+                    if kind == "timeout_restart_failed"
+                    else "ExifTool s'est arrêté et n'a pas pu être relancé ; "
+                    "opération interrompue."
+                )
+
+            for path in unsupported:
+                record_row({
                     "timestamp": _timestamp(), "relative_path": path.name,
                     "operation": operation,
-                    "fingerprint_before": before, "fingerprint_after": after,
-                    "operation_result": result, "operation_error": error,
-                }
-                rows.append(row)
-                journal.append(row)
-                _emit(callbacks, "on_file_processed", path.name, result, error)
-                if result.startswith("failed_"):
-                    _emit(callbacks, "on_error", f"{path.name} : {error or result}")
-                done += 1
-                _emit(callbacks, "on_progress", done, total, path.name)
-                if result == RESULT_OTHER and not session.is_running:
+                    "fingerprint_before": "", "fingerprint_after": "",
+                    "operation_result": RESULT_UNSUPPORTED,
+                    "operation_error": "format non supporté en écriture",
+                })
+
+            n_workers = plan.strip_workers
+
+            if n_workers <= 1:
+                # Chemin strictement séquentiel : journalisation par fichier.
+                session = sessions[0]
+                for path in supported:
                     if cancel():
                         stopped = True
+                        LOGGER.warning("%s annulée entre deux fichiers", operation)
                         break
-                    if not session.ensure_alive_or_restart():
-                        global_error = (
-                            "ExifTool s'est arrêté et n'a pas pu être relancé ; "
-                            "opération interrompue."
-                        )
+                    imm = immediate_row_for(0, path)
+                    if imm is not None:
+                        record_row(imm)
+                        continue
+                    res = _process_strip_file(
+                        session, client, path,
+                        operation=operation, write_args=write_args,
+                        verify=verify, residual_result=residual_result,
+                        icc_before=icc_for(path), cancel=cancel,
+                    )
+                    record_row(res.row)
+                    if res.fatal_kind == "cancelled":
                         stopped = True
                         break
+                    if res.fatal_kind in (
+                        "timeout_restart_failed", "crash_restart_failed"
+                    ):
+                        global_error = fatal_message_for(res.fatal_kind)
+                        stopped = True
+                        break
+            else:
+                # Préclassement sans I/O pour séparer skips immédiats et écritures.
+                immediate_rows: dict[int, dict[str, str]] = {}
+                write_positions: list[int] = []
+                path_by_pos: dict[int, Path] = {}
+                for pos, path in enumerate(supported):
+                    path_by_pos[pos] = path
+                    imm = immediate_row_for(pos, path)
+                    if imm is not None:
+                        immediate_rows[pos] = imm
+                    else:
+                        write_positions.append(pos)
+
+                if not write_positions:
+                    for pos in sorted(immediate_rows):
+                        record_row(immediate_rows[pos])
+                    if cancel():
+                        stopped = True
+                else:
+                    # Sessions supplémentaires (la primaire existe déjà).
+                    wanted_sessions = min(n_workers, len(write_positions))
+                    active_sessions = [sessions[0]]
+                    while len(active_sessions) < wanted_sessions and not cancel():
+                        extra: _StayOpenSession | None = None
+                        try:
+                            extra = _StayOpenSession(
+                                client, cancel, restart_budget=restart_budget
+                            )
+                            if extra.start():
+                                active_sessions.append(extra)
+                                sessions.append(extra)
+                            else:
+                                try:
+                                    extra.close()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                break
+                        except ExifToolError as exc:
+                            LOGGER.warning(
+                                "Session d'écriture supplémentaire indisponible : %s",
+                                exc,
+                            )
+                            break
+
+                    k = len(active_sessions)
+                    work_q: queue.Queue[int] = queue.Queue(maxsize=max(k, 2 * k))
+                    result_q: queue.Queue[tuple[int, dict[str, str], str]] = queue.Queue()
+                    stop_flag = threading.Event()
+                    outstanding: set[int] = set()
+                    ready_rows: dict[int, dict[str, str]] = {}
+                    emitted_positions: set[int] = set()
+
+                    def worker_loop(session: _StayOpenSession) -> None:
+                        while not stop_flag.is_set() and not cancel():
+                            try:
+                                pos = work_q.get(timeout=0.1)
+                            except queue.Empty:
+                                continue
+                            try:
+                                res = _process_strip_file(
+                                    session, client, path_by_pos[pos],
+                                    operation=operation, write_args=write_args,
+                                    verify=verify, residual_result=residual_result,
+                                    icc_before=icc_for(path_by_pos[pos]),
+                                    cancel=cancel,
+                                )
+                                result_q.put((pos, res.row, res.fatal_kind))
+                            except Exception as exc:  # noqa: BLE001 — isolation par fichier
+                                LOGGER.exception(
+                                    "%s : échec inattendu sur %s",
+                                    operation, path_by_pos[pos].name,
+                                )
+                                result_q.put((pos, {
+                                    "timestamp": _timestamp(),
+                                    "relative_path": path_by_pos[pos].name,
+                                    "operation": operation,
+                                    "fingerprint_before": "",
+                                    "fingerprint_after": "",
+                                    "operation_result": RESULT_OTHER,
+                                    "operation_error": str(exc)[:200] or "erreur inattendue",
+                                }, ""))
+
+                    emit_cursor = 0
+
+                    def drain_ready_contiguous() -> None:
+                        nonlocal emit_cursor
+                        while emit_cursor < len(supported):
+                            if emit_cursor in immediate_rows:
+                                record_row(immediate_rows[emit_cursor])
+                                emitted_positions.add(emit_cursor)
+                                emit_cursor += 1
+                            elif emit_cursor in ready_rows:
+                                record_row(ready_rows.pop(emit_cursor))
+                                emitted_positions.add(emit_cursor)
+                                emit_cursor += 1
+                            else:
+                                break
+
+                    window = max(2, 2 * k)
+                    next_submit_idx = 0
+                    with ThreadPoolExecutor(
+                        max_workers=k, thread_name_prefix="exif-strip"
+                    ) as executor:
+                        futures = [
+                            executor.submit(worker_loop, s) for s in active_sessions
+                        ]
+                        while next_submit_idx < len(write_positions) or outstanding:
+                            # Alimente la fenêtre bornée en tâches non terminées.
+                            while (
+                                next_submit_idx < len(write_positions)
+                                and len(outstanding) < window
+                                and not stop_flag.is_set()
+                                and not cancel()
+                            ):
+                                pos = write_positions[next_submit_idx]
+                                next_submit_idx += 1
+                                work_q.put(pos)
+                                outstanding.add(pos)
+                            drain_ready_contiguous()
+                            if stop_flag.is_set() or cancel():
+                                stop_flag.set()
+                                break
+                            if not outstanding:
+                                break
+                            try:
+                                pos, row, fatal_kind = result_q.get(timeout=0.05)
+                            except queue.Empty:
+                                continue
+                            outstanding.discard(pos)
+                            ready_rows[pos] = row
+                            if fatal_kind and fatal_kind != "cancelled":
+                                stop_flag.set()
+                                if not global_error:
+                                    global_error = fatal_message_for(fatal_kind)
+                            elif fatal_kind == "cancelled":
+                                stop_flag.set()
+
+                        # Fin de traitement (fin normale, annulation ou arrêt fatal).
+                        stop_flag.set()
+                        for fut in futures:
+                            fut.result()
+                        # Récupère tous les résultats réellement terminés restants.
+                        while True:
+                            try:
+                                pos, row, _fatal = result_q.get_nowait()
+                            except queue.Empty:
+                                break
+                            outstanding.discard(pos)
+                            if pos not in emitted_positions:
+                                ready_rows[pos] = row
+
+                    # Émission finale ordonnée de tout ce qui a été effectivement
+                    # traité et non encore journalisé (aucune ligne en double).
+                    for pos in sorted(
+                        set(ready_rows) | (set(immediate_rows) - emitted_positions)
+                    ):
+                        if pos in emitted_positions:
+                            continue
+                        if pos in immediate_rows:
+                            record_row(immediate_rows[pos])
+                        else:
+                            record_row(ready_rows[pos])
+                        emitted_positions.add(pos)
+
+                    if global_error:
+                        stopped = True
+                    if cancel():
+                        stopped = True
+                    LOGGER.info(
+                        "%s : passe parallèle terminée (%d workers).", operation, k
+                    )
     finally:
         try:
-            if session is not None:
-                session.close()
+            _close_all_sessions(sessions)
         finally:
             try:
                 journal.close()

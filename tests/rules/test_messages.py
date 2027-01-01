@@ -55,6 +55,7 @@ def test_messages_catalog_integrity_and_formatting() -> None:
         "aperture_high",
         "iso_high",
         "slow_shutter",
+        "flash_fired",
         "exposure_distribution",
         "white_balance_variation",
         "gps_coverage",

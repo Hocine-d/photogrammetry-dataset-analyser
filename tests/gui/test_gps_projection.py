@@ -562,6 +562,51 @@ def test_filter_projection_preserves_origin_and_reuses_points() -> None:
     assert split_filtered.track_segments == ()
 
 
+def test_adaptive_session_gaps_per_base_and_anchored_on_filter() -> None:
+    naive_t = datetime(2026, 6, 1, 8, 0, 0)
+    aware_t = datetime(2026, 6, 1, 8, 0, 0, tzinfo=UTC)
+    # Base naïve : 4 écarts de 20 min (médiane haute 1200 s -> seuil 4800 s = 80 min),
+    # dont une photo sans GPS qui participe malgré tout au seuil global du dossier.
+    # Un écart final de 60 min (3600 s <= 4800 s) reste donc relié.
+    naive_photos = [
+        _photo("n0.jpg", gps=GpsData(45.000, 4.0), datetime_original=naive_t),
+        _photo("n1.jpg", gps=None, datetime_original=naive_t + timedelta(minutes=20)),
+        _photo("n2.jpg", gps=GpsData(45.001, 4.0), datetime_original=naive_t + timedelta(minutes=40)),
+        _photo("n3.jpg", gps=GpsData(45.002, 4.0), datetime_original=naive_t + timedelta(minutes=60)),
+        _photo("n4.jpg", gps=GpsData(45.003, 4.0), datetime_original=naive_t + timedelta(minutes=80)),
+        _photo("n5.jpg", gps=GpsData(45.004, 4.0), datetime_original=naive_t + timedelta(minutes=140)),
+    ]
+    # Base offset-aware : écarts de 1 min -> seuil plancher 1800 s (30 min).
+    # Un écart final de 40 min (2400 s > 1800 s) coupe donc le segment.
+    aware_photos = [
+        _photo("a0.jpg", gps=GpsData(45.010, 4.0), datetime_original=aware_t),
+        _photo("a1.jpg", gps=GpsData(45.011, 4.0), datetime_original=aware_t + timedelta(minutes=1)),
+        _photo("a2.jpg", gps=GpsData(45.012, 4.0), datetime_original=aware_t + timedelta(minutes=2)),
+        _photo("a3.jpg", gps=GpsData(45.013, 4.0), datetime_original=aware_t + timedelta(minutes=3)),
+        _photo("a4.jpg", gps=GpsData(45.014, 4.0), datetime_original=aware_t + timedelta(minutes=43)),
+        _photo("a5.jpg", gps=GpsData(45.015, 4.0), datetime_original=aware_t + timedelta(minutes=44)),
+    ]
+    base = project_photos([*naive_photos, *aware_photos])
+    assert isinstance(base.session_gaps_by_base, MappingProxyType)
+    assert dict(base.session_gaps_by_base) == {
+        "naive": 4800.0,
+        "offset-aware": 1800.0,
+    }
+    assert base.track_segments == (
+        ("a0.jpg", "a1.jpg", "a2.jpg", "a3.jpg"),
+        ("a4.jpg", "a5.jpg"),
+        ("n0.jpg", "n2.jpg", "n3.jpg", "n4.jpg", "n5.jpg"),
+    )
+
+    # Le filtrage ne recalcule pas le seuil : n4-n5 (60 min) reste relié grâce au seuil 80 min ancré.
+    filtered = filter_projection(base, [naive_photos[4], naive_photos[5]])
+    assert dict(filtered.session_gaps_by_base) == {
+        "naive": 4800.0,
+        "offset-aware": 1800.0,
+    }
+    assert filtered.track_segments == (("n4.jpg", "n5.jpg"),)
+
+
 def test_filter_projection_empty_subset_and_outlier_removal() -> None:
     cluster = [
         _photo("c1.jpg", gps=GpsData(48.8566, 2.3522)),

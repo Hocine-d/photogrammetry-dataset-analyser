@@ -995,7 +995,7 @@ def _load_plan_lookup(
     """Charge ``preparation_plan.json`` et indexe ses opérations validées.
 
     Applique les mêmes validations de schéma/mode que
-    ``DatasetPreparer.load_plan()`` (schéma v3, algorithme d'empreinte, mode
+    ``DatasetPreparer.load_plan()`` (schéma v1, algorithme d'empreinte, mode
     d'intégrité, empreinte partielle et SHA-256 complet requis en mode
     ``full`` pour une opération prête). Retourne
     ``(mode_d_intégrité, opérations_par_chemin_source)`` ; ``None`` si le plan

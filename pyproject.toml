@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "photogrammetry-analyser"
-version = "0.9.0"
+version = "0.10.0"
 description = "Photogrammetry Dataset Analyser - contrôle préalable des jeux de photographies destinés à la photogrammétrie"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -113,4 +113,6 @@ ignore_names = [
     "tzname",
     "HKEY_CURRENT_USER",
     "KEY_WOW64_32KEY",
+    "dwLength",
+    "cbSize",
 ]

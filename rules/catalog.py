@@ -56,6 +56,7 @@ RULE_CATALOG: Mapping[str, RuleInfo] = MappingProxyType(
             aperture_high="Ouverture très fermée",
             iso_high="ISO élevé",
             slow_shutter="Vitesse lente",
+            flash_fired="Flash déclenché",
         ),
         # --- constats de lot ciblant un sous-ensemble de fichiers -----
         **_entries(

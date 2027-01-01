@@ -7,9 +7,11 @@ exécutable en ligne de commande :
     python -m core.analysis_engine <dossier> --json <fichier>
 
 Pipeline : scan → empreintes partielles → lecture ExifTool par lots →
-lecture Pillow (parallélisée et bornée par un budget mémoire) → doublons en
-trois passes (optionnelle) → PhotoRecord (et SHA-256 complet optionnel) →
-règles (photo puis dataset, si analyse non annulée) → DatasetReport.
+résolution du contrôle de lecture (``full`` / ``header`` / ``auto``, une seule
+décision pour tout le dataset) → lecture Pillow (parallélisée et bornée par un
+budget mémoire) → doublons en trois passes (optionnelle) → PhotoRecord (et
+SHA-256 complet optionnel) → règles (photo puis dataset, si analyse non
+annulée) → DatasetReport.
 """
 
 from __future__ import annotations
@@ -54,11 +56,15 @@ from core.models import (
     RuleContext,
     ScanSummary,
     TemporalCohort,
+    is_naive_datetime,
 )
+from core.parallelism import WorkerPlan, map_bounded_ordered, resolve_worker_plan
 from core.paths import extended_path
+from core.read_mode import ReadCheckFile, resolve_read_check_mode
 from core.report_serialization import report_to_json
 from core.time_range import refine_with_subsec
 from readers.exiftool_client import ExifToolClient
+from readers.exiftool_pool import ExifToolReadPool
 from readers.exiftool_reader import ExifData, ExifReadResult, read_exif_metadata
 from readers.file_fingerprint import compute_integrity_fingerprint, compute_sha256_full
 from readers.image_reader import (
@@ -74,8 +80,6 @@ LOGGER = logging.getLogger(__name__)
 
 #: Période (s) à laquelle l'annulation est re-testée pendant l'attente des tâches.
 _CANCEL_POLL_S = 0.2
-_DEFAULT_MAX_WORKERS = 8
-_DEFAULT_DECODE_MEMORY_MB = 2048
 _PILLOW_WINDOW_FACTOR = 2
 _BYTES_PER_MIB = 1024 * 1024
 _NS_PER_SECOND = 1_000_000_000
@@ -133,8 +137,32 @@ def _no_cancel() -> bool:
     return False
 
 
-def _is_naive_datetime(dt: datetime) -> bool:
-    return dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None
+def _exiftool_stay_open_timeout(exiftool_cfg: Mapping[str, Any]) -> float:
+    raw = exiftool_cfg.get("stay_open_timeout_seconds", 30.0)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw)
+    return 30.0
+
+
+def _exiftool_chunk_size(exiftool_cfg: Mapping[str, Any]) -> int:
+    """Taille de lot EXIF normalisée (50 si absente ou invalide)."""
+    raw = exiftool_cfg.get("read_chunk_size", 50)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    return 50
+
+
+def _exiftool_recycle_tasks(exiftool_cfg: Mapping[str, Any]) -> int:
+    return max(50, 20_000 // _exiftool_chunk_size(exiftool_cfg))
+
+
+def _exif_pool_worker_count(
+    exif_workers: int, candidate_count: int, exiftool_cfg: Mapping[str, Any]
+) -> int:
+    """Processus EXIF à démarrer : au plus un par lot utile, plafonné par le plan."""
+    chunk_size = _exiftool_chunk_size(exiftool_cfg)
+    batch_count = max(1, (candidate_count + chunk_size - 1) // chunk_size)
+    return max(1, min(max(1, exif_workers), batch_count))
 
 
 def build_cohorts(photos: Sequence[PhotoRecord]) -> tuple[TemporalCohort, ...]:
@@ -155,7 +183,7 @@ def build_cohorts(photos: Sequence[PhotoRecord]) -> tuple[TemporalCohort, ...]:
             refined=refined,
             subsec=photo.subsec,
         )
-        if _is_naive_datetime(photo.datetime_original):
+        if is_naive_datetime(photo.datetime_original):
             naive.append(entry)
         else:
             aware.append(entry)
@@ -172,28 +200,6 @@ def _exposure_median(photos: Sequence[PhotoRecord]) -> float | None:
     if not values:
         return None
     return float(statistics.median(values))
-
-
-def _resolve_max_workers(analysis_cfg: Mapping[str, Any]) -> int:
-    raw = analysis_cfg.get("max_workers")
-    if raw is None:
-        return min(_DEFAULT_MAX_WORKERS, os.cpu_count() or 1)
-    if isinstance(raw, bool):
-        raise ValueError(f"analysis.max_workers invalide : {raw!r}")
-    workers = int(raw)
-    if workers < 1:
-        raise ValueError(f"analysis.max_workers doit valoir >= 1 (reçu : {raw!r})")
-    return workers
-
-
-def _resolve_decode_budget_bytes(analysis_cfg: Mapping[str, Any]) -> int:
-    raw = analysis_cfg.get("max_decode_memory_mb", _DEFAULT_DECODE_MEMORY_MB)
-    if isinstance(raw, bool):
-        raise ValueError(f"analysis.max_decode_memory_mb invalide : {raw!r}")
-    mb = int(raw)
-    if mb < 1:
-        raise ValueError(f"analysis.max_decode_memory_mb doit valoir >= 1 (reçu : {raw!r})")
-    return mb * _BYTES_PER_MIB
 
 
 def _resolve_max_image_pixels(analysis_cfg: Mapping[str, Any]) -> int | None:
@@ -329,6 +335,10 @@ class AnalysisEngine:
         scan = scan_dataset(self._source, self._config)
         analysis_cfg = self._config.get("analysis") or {}
         prep_cfg = self._config.get("preparation") or {}
+        exiftool_cfg = self._config.get("exiftool") or {}
+        worker_plan = resolve_worker_plan(self._config)
+        # Validation anticipée de max_image_pixels (contrat ValueError).
+        _resolve_max_image_pixels(analysis_cfg)
         detect_duplicates = bool(analysis_cfg.get("detect_exact_duplicates", True))
         compute_full_sha = bool(prep_cfg.get("compute_full_sha256", False))
 
@@ -338,35 +348,148 @@ class AnalysisEngine:
             stages_count += 1
         progress = _ProgressCoordinator(stages_count * candidate_count, callbacks.on_progress)
 
-        # 2. Empreintes partielles — lecture ≤ 8192 octets par fichier
-        stage("Calcul des empreintes d'intégrité…")
-        identities, stat_errors = self._collect_identities(
-            scan.candidates, cancel, emit_error, progress.bump
+        LOGGER.info(
+            "Workers effectifs : I/O=%d, EXIF=%d, Pillow=%d, budget décodage=%d Mio",
+            worker_plan.io_workers,
+            worker_plan.exif_workers,
+            worker_plan.pillow_workers,
+            worker_plan.decode_budget_bytes // _BYTES_PER_MIB,
         )
 
-        # 3. Lecture ExifTool par lots
-        if not self._cancelled and identities:
-            stage("Lecture des métadonnées EXIF…")
-            exif_progress, complete_exif = progress.make_stage_reporter(candidate_count)
-            exif_result = self._read_exif(identities, cancel, exif_progress)
-            if exif_result.partial or cancel():
-                self._cancelled = True
+        # Pré-chauffage des processus ExifTool -stay_open EN PARALLÈLE des
+        # empreintes partielles : leur démarrage (Perl/PAR + antivirus) est ainsi
+        # recouvert par un calcul I/O antérieur au lieu de bloquer l'étape EXIF.
+        exif_pool: ExifToolReadPool | None = None
+        if (
+            scan.candidates
+            and exiftool_cfg.get("read_transport", "stay_open") != "batch"
+            and getattr(self._client, "available", False)
+            and not cancel()
+        ):
+            try:
+                exif_pool = ExifToolReadPool.from_client(
+                    self._client,
+                    _exif_pool_worker_count(
+                        worker_plan.exif_workers, candidate_count, exiftool_cfg
+                    ),
+                    timeout_seconds=_exiftool_stay_open_timeout(exiftool_cfg),
+                    recycle_after_tasks=_exiftool_recycle_tasks(exiftool_cfg),
+                )
+                exif_pool.warm_up()
+            except Exception as exc:  # noqa: BLE001 — repli pool interne à l'étape
+                LOGGER.warning("Pré-chauffage du pool EXIF indisponible (%s)", exc)
+                exif_pool = None
+
+        try:
+            # 2. Empreintes partielles — lecture ≤ 8192 octets par fichier
+            stage("Calcul des empreintes d'intégrité…")
+            identities, stat_errors = self._collect_identities(
+                scan.candidates,
+                cancel,
+                emit_error,
+                progress.bump,
+                max_workers=worker_plan.io_workers,
+            )
+
+            # 3. Lecture ExifTool par lots
+            if not self._cancelled and identities:
+                stage("Lecture des métadonnées EXIF…")
+                exif_progress, complete_exif = progress.make_stage_reporter(candidate_count)
+                exif_result = self._read_exif(
+                    identities,
+                    cancel,
+                    exif_progress,
+                    worker_plan=worker_plan,
+                    exiftool_cfg=exiftool_cfg,
+                    pool=exif_pool,
+                )
+                if exif_result.partial or cancel():
+                    self._cancelled = True
+                else:
+                    complete_exif()
+            elif self._cancelled:
+                exif_result = ExifReadResult(
+                    data={},
+                    status=ExifToolRunStatus(
+                        available=False, cause="analyse interrompue avant la lecture EXIF"
+                    ),
+                    partial=True,
+                )
             else:
-                complete_exif()
+                exif_result = ExifReadResult(
+                    data={},
+                    status=ExifToolRunStatus(available=self._client.available),
+                    partial=False,
+                )
+        finally:
+            # Libère les processus ExifTool avant Pillow ; en chemin normal le
+            # palier complete_exif() a déjà été émis juste avant cette fermeture.
+            if exif_pool is not None:
+                exif_pool.close()
+
+        # 3 bis. Résolution unique du contrôle de lecture (hors garde
+        # d'annulation) : les dimensions EXIF sont disponibles, aucune lecture
+        # disque supplémentaire n'est effectuée.
+        read_check_files: list[ReadCheckFile] = []
+        for identity in identities:
+            ext = os.path.splitext(identity.relative_path)[1].lower()
+            if ext in self._metadata_only_extensions:
+                continue
+            exif = exif_result.data.get(identity.relative_path)
+            file_type = (
+                exif.file_type
+                if exif is not None and exif.file_type
+                else _EXTENSION_FILE_TYPES.get(ext)
+            )
+            read_check_files.append(
+                ReadCheckFile(
+                    size_bytes=identity.size_bytes,
+                    file_type=file_type,
+                    width=exif.width if exif is not None else None,
+                    height=exif.height if exif is not None else None,
+                )
+            )
+        max_workers = worker_plan.pillow_workers
+        cpu_count = os.cpu_count() or 1
+        budget_bytes = worker_plan.decode_budget_bytes
+        max_pixels = _resolve_max_image_pixels(analysis_cfg)
+        decision = resolve_read_check_mode(
+            read_check_files,
+            configured=analysis_cfg.get("read_check_mode", "auto"),
+            max_workers=max_workers,
+            max_decode_memory_bytes=budget_bytes,
+            max_image_pixels=max_pixels,
+            cpu_count=cpu_count,
+        )
+        pillow_will_run = not self._cancelled and decision.pixel_file_count > 0
+        warn_header = decision.effective == "header" and pillow_will_run
+        if warn_header:
+            extra = (
+                " — contrôle d'en-tête : un fichier tronqué après l'en-tête "
+                "peut être classé OK"
+            )
         elif self._cancelled:
-            exif_result = ExifReadResult(
-                data={},
-                status=ExifToolRunStatus(
-                    available=False, cause="analyse interrompue avant la lecture EXIF"
-                ),
-                partial=True,
-            )
+            extra = " — lecture Pillow non exécutée (analyse annulée)"
+        elif decision.pixel_file_count == 0:
+            extra = " — aucun fichier pixel à contrôler"
         else:
-            exif_result = ExifReadResult(
-                data={},
-                status=ExifToolRunStatus(available=self._client.available),
-                partial=False,
-            )
+            extra = ""
+        log = LOGGER.warning if warn_header else LOGGER.info
+        log(
+            "Contrôle de lecture : %s → %s (reason=%s, coût full estimé %.1f s, "
+            "budget %.1f s, %d fichier(s) pixel(s), %d dimension(s) inconnue(s), "
+            "workers=%d, cpu=%d)%s",
+            decision.configured,
+            decision.effective,
+            decision.reason,
+            decision.estimated_full_seconds,
+            decision.budget_seconds,
+            decision.pixel_file_count,
+            decision.unknown_dimensions_count,
+            max_workers,
+            cpu_count,
+            extra,
+        )
 
         # 4. Lecture Pillow parallélisée (fichiers pixels uniquement)
         pillow_results: dict[str, PillowReadResult] = {}
@@ -374,7 +497,13 @@ class AnalysisEngine:
             stage("Lecture des images…")
             pillow_progress, complete_pillow = progress.make_stage_reporter(candidate_count)
             pillow_results = self._read_images(
-                identities, cancel, emit_error, pillow_progress, len(identities)
+                identities,
+                cancel,
+                emit_error,
+                pillow_progress,
+                len(identities),
+                read_check_mode=decision.effective,
+                worker_plan=worker_plan,
             )
             if not self._cancelled:
                 complete_pillow()
@@ -390,6 +519,7 @@ class AnalysisEngine:
                 cancel_check=cancel,
                 on_progress=dup_progress,
                 verify_identity=True,
+                max_workers=worker_plan.io_workers,
             )
             if not self._cancelled and not cancel():
                 complete_dup()
@@ -415,6 +545,7 @@ class AnalysisEngine:
             cancel,
             compute_full_sha256=compute_full_sha,
             sha_progress=sha_progress,
+            io_workers=worker_plan.io_workers,
         )
         if not self._cancelled and cancel():
             self._cancelled = True
@@ -494,6 +625,7 @@ class AnalysisEngine:
             findings=findings,
             ignored_files=scan.ignored_files,
             is_partial=self._cancelled,
+            read_check=decision,
         )
         if self._cancelled and callbacks.on_cancelled is not None:
             callbacks.on_cancelled()
@@ -501,55 +633,99 @@ class AnalysisEngine:
 
     # -- étapes internes ---------------------------------------------------
 
+    @staticmethod
+    def _collect_one_identity(
+        path: Path,
+    ) -> tuple[str, FileIdentity | None, str | None]:
+        try:
+            stat = extended_path(path).stat()
+        except OSError as exc:
+            msg = f"accès impossible ({exc.strerror or exc})"
+            return path.name, None, msg
+        return (
+            path.name,
+            FileIdentity(
+                relative_path=path.name,
+                path=path,
+                size_bytes=stat.st_size,
+                mtime_ns=stat.st_mtime_ns,
+                integrity_fingerprint=compute_integrity_fingerprint(
+                    path,
+                    expected_identity=(stat.st_size, stat.st_mtime_ns),
+                ),
+            ),
+            None,
+        )
+
     def _collect_identities(
         self,
         candidates: Sequence[Path],
         cancel: Callable[[], bool],
         emit_error: Callable[..., None],
         bump_progress: Callable[[int], None],
+        max_workers: int | None = None,
     ) -> tuple[list[FileIdentity], dict[str, str]]:
-        identities: list[FileIdentity] = []
+        workers = (
+            max_workers
+            if max_workers is not None
+            else resolve_worker_plan(self._config).io_workers
+        )
+        collected: list[FileIdentity] = []
         stat_errors: dict[str, str] = {}
-        for path in candidates:
-            if cancel():
-                self._cancelled = True
-                break
-            try:
-                stat = extended_path(path).stat()
-            except OSError as exc:
-                msg = f"accès impossible ({exc.strerror or exc})"
-                emit_error(f"{path.name} : {msg}")
-                stat_errors[path.name] = msg
-                bump_progress(1)
-                continue
-            identities.append(
-                FileIdentity(
-                    relative_path=path.name,
-                    path=path,
-                    size_bytes=stat.st_size,
-                    mtime_ns=stat.st_mtime_ns,
-                    integrity_fingerprint=compute_integrity_fingerprint(
-                        path,
-                        expected_identity=(stat.st_size, stat.st_mtime_ns),
-                    ),
-                )
-            )
+
+        def on_done(outcome: tuple[str, FileIdentity | None, str | None]) -> None:
+            name, identity, error_message = outcome
+            if identity is not None:
+                collected.append(identity)
+            elif error_message is not None:
+                stat_errors[name] = error_message
+                emit_error(f"{name} : {error_message}")
             bump_progress(1)
-        return identities, stat_errors
+
+        outcome = map_bounded_ordered(
+            self._collect_one_identity,
+            list(candidates),
+            max_workers=workers,
+            cancel_check=cancel,
+            on_complete=on_done,
+        )
+        if outcome.cancelled:
+            self._cancelled = True
+        # Conserve l'ordre d'origine de scan.candidates (trié par nom au scan).
+        order = {p.name: i for i, p in enumerate(candidates)}
+        collected.sort(key=lambda ident: order.get(ident.relative_path, 0))
+        return collected, stat_errors
 
     def _read_exif(
         self,
         identities: Sequence[FileIdentity],
         cancel: Callable[[], bool],
         on_batch_done: Callable[[int, int], None],
+        *,
+        worker_plan: WorkerPlan | None = None,
+        exiftool_cfg: Mapping[str, Any] | None = None,
+        pool: ExifToolReadPool | None = None,
     ) -> ExifReadResult:
         paths = [identity.path for identity in identities]
+        exif_section: Mapping[str, Any] = exiftool_cfg or (
+            self._config.get("exiftool") or {}
+        )
+        plan = worker_plan or resolve_worker_plan(self._config)
+        transport = exif_section.get("read_transport", "stay_open")
+        chunk_size = _exiftool_chunk_size(exif_section)
+        timeout_s = _exiftool_stay_open_timeout(exif_section)
         return read_exif_metadata(
             self._source,
             paths,
             self._client,
             cancel_check=cancel,
             on_batch_done=on_batch_done,
+            max_workers=plan.exif_workers,
+            use_stay_open_pool=(transport != "batch"),
+            chunk_size=chunk_size,
+            stay_open_timeout_seconds=timeout_s,
+            rescue_on_failure=True,
+            pool=pool,
         )
 
     def _read_images(
@@ -559,12 +735,15 @@ class AnalysisEngine:
         emit_error: Callable[..., None],
         on_image_progress: Callable[[int, int], None],
         total_images: int,
+        *,
+        read_check_mode: str,
+        worker_plan: WorkerPlan | None = None,
     ) -> dict[str, PillowReadResult]:
         analysis_cfg = self._config.get("analysis") or {}
-        read_check_mode = str(analysis_cfg.get("read_check_mode", "full"))
-        max_workers = _resolve_max_workers(analysis_cfg)
+        plan = worker_plan or resolve_worker_plan(self._config)
+        max_workers = plan.pillow_workers
         configure_pillow_limits(_resolve_max_image_pixels(analysis_cfg))
-        budget = DecodeMemoryBudget(_resolve_decode_budget_bytes(analysis_cfg))
+        budget = DecodeMemoryBudget(plan.decode_budget_bytes)
 
         results: dict[str, PillowReadResult] = {}
         pending: dict[Future, Path] = {}
@@ -641,30 +820,30 @@ class AnalysisEngine:
     ) -> tuple[ReadResult, str | None, str | None, int | None, int | None]:
         ext = os.path.splitext(rel)[1].lower()
         if ext not in self._metadata_only_extensions and pillow is not None and pillow.decoded:
+            fallback_format = exif.file_type.upper() if exif and exif.file_type else None
             return (
                 ReadResult.OK,
                 None,
-                pillow.format or (exif.file_type if exif else None),
+                pillow.format or fallback_format,
                 pillow.width,
                 pillow.height,
             )
 
         pillow_error = pillow.error if pillow is not None else "pixels non décodés"
         if exif is not None and exif.file_type and exif.width and exif.height:
-            fmt = exif.file_type
+            fmt_upper = exif.file_type.upper()
             width, height = exif.width, exif.height
-            fmt_upper = fmt.upper()
             if ext in self._metadata_only_extensions and fmt_upper in self._metadata_only_types:
-                return ReadResult.METADATA_ONLY, "pixels non décodables par Pillow", fmt, width, height
+                return ReadResult.METADATA_ONLY, "pixels non décodables par Pillow", fmt_upper, width, height
             if fmt_upper not in self._supported_types:
                 return (
                     ReadResult.UNSUPPORTED,
-                    f"format {fmt} non exploitable par l'application",
-                    fmt,
+                    f"format {fmt_upper} non exploitable par l'application",
+                    fmt_upper,
                     width,
                     height,
                 )
-            return ReadResult.UNREADABLE, pillow_error, fmt, width, height
+            return ReadResult.UNREADABLE, pillow_error, fmt_upper, width, height
 
         return (
             ReadResult.UNREADABLE,
@@ -698,6 +877,7 @@ class AnalysisEngine:
         *,
         compute_full_sha256: bool = False,
         sha_progress: Callable[[int, int], None] | None = None,
+        io_workers: int | None = None,
     ) -> tuple[tuple[PhotoRecord, ...], int, int]:
         """Construit les PhotoRecords et détermine ``read_result``."""
         records: list[PhotoRecord] = []
@@ -793,6 +973,7 @@ class AnalysisEngine:
                     subsec=exif.subsec if exif else None,
                     orientation_tag=orientation_tag,
                     white_balance=exif.white_balance if exif else None,
+                    flash_fired=exif.flash_fired if exif else None,
                     gps=exif.gps if exif else None,
                     gps_state=exif.gps_state if exif else GpsState.ABSENT,
                     exif_warnings=exif.warnings if exif else (),
@@ -800,7 +981,9 @@ class AnalysisEngine:
             )
 
         if compute_full_sha256 and not self._cancelled and records:
-            records = self._enrich_full_sha256(records, stat_errors, cancel, sha_progress)
+            records = self._enrich_full_sha256(
+                records, stat_errors, cancel, sha_progress, io_workers=io_workers
+            )
 
         return (
             tuple(sorted(records, key=lambda r: r.relative_path)),
@@ -814,6 +997,8 @@ class AnalysisEngine:
         stat_errors: Mapping[str, str],
         cancel: Callable[[], bool] | None,
         sha_progress: Callable[[int, int], None] | None,
+        *,
+        io_workers: int | None = None,
     ) -> list[PhotoRecord]:
         """Enrichit les records ; chaque hash est vérifié sans seconde lecture."""
         total = len(records)
@@ -830,7 +1015,11 @@ class AnalysisEngine:
         if not indices_to_hash:
             return records
 
-        max_workers = _resolve_max_workers(self._config.get("analysis") or {})
+        max_workers = (
+            io_workers
+            if io_workers is not None
+            else resolve_worker_plan(self._config).io_workers
+        )
         enriched = list(records)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             pending: dict[Future, int] = {}
@@ -911,11 +1100,11 @@ class AnalysisEngine:
                 if produced:
                     findings.extend(produced)
                     if per_rule_refresh:
-                        ctx = replace(ctx, findings=tuple(findings))
+                        ctx = ctx.with_findings(findings)
 
         evaluate_group(PHOTO_RULES, per_rule_refresh=False)
         if not stopped and len(findings) != len(context.findings):
-            ctx = replace(ctx, findings=tuple(findings))
+            ctx = ctx.with_findings(findings)
         if not stopped:
             evaluate_group(DATASET_RULES, per_rule_refresh=True)
         return tuple(findings)

@@ -136,8 +136,8 @@ def test_preparation_panel_rollback_when_start_returns_false(
     monkeypatch.setattr(
         dataset_preparer.DatasetPreparer,
         "build_plan",
-        lambda self, name, decisions, keep_names=False: make_preparation_plan(
-            source_path=dataset_dir
+        lambda self, name, decisions, keep_names=False, start_index=1: (
+            make_preparation_plan(source_path=dataset_dir)
         ),
     )
     monkeypatch.setattr(win.coordinator, "start", lambda *a, **kw: False)
@@ -612,8 +612,8 @@ def test_preparation_execution_start_failure_refreshes_enabled(
     monkeypatch.setattr(
         dataset_preparer.DatasetPreparer,
         "build_plan",
-        lambda self, name, decisions, keep_names=False: make_preparation_plan(
-            source_path=dataset_dir
+        lambda self, name, decisions, keep_names=False, start_index=1: (
+            make_preparation_plan(source_path=dataset_dir)
         ),
     )
     launched: list[str] = []

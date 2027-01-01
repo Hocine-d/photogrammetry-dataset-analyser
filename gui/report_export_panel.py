@@ -23,6 +23,24 @@ from gui.worker_runner import WorkerCoordinator, WorkerTask
 from gui.workflow_state import WorkflowUiState
 from services import report_generator
 
+_EXPORT_TOOLTIP = (
+    "Exporter un rapport HTML autonome, détaillé et instantané du dataset "
+    "(état du tri au moment de l'export, sans déplacement des photographies). "
+    "Les coordonnées GPS sont exclues."
+)
+_EXPORT_TOOLTIP_PREPARED = (
+    "Exporter un rapport HTML autonome et détaillé du dataset. "
+    "Les coordonnées GPS sont exclues."
+)
+_INVENTORY_TOOLTIP = (
+    "Ajoute un inventaire CSV d'une ligne par photographie (tableau à 28 colonnes), "
+    "sans coordonnées GPS."
+)
+_JSON_TOOLTIP = (
+    "Ajoute un export JSON structuré de tout le dataset, destiné aux traitements "
+    "automatisés, sans coordonnées GPS."
+)
+
 
 class ReportExportPanel(QGroupBox):
     """Panneau de l'espace 4 « Rapports et édition métadonnées » : sélection du dossier et export HTML/JSON/CSV."""
@@ -42,6 +60,12 @@ class ReportExportPanel(QGroupBox):
         self.hide()
 
         layout = QGridLayout(self)
+        # Interlignes : 2 px de base + 8 px de marge haute virtuelle sur les deux
+        # lignes de cases (hauteur minimale 28 px, cases alignées en bas) = 10 px
+        # entre le dossier et la 1re case puis entre les deux cases ; l'écart
+        # avant le bouton est de 2 px et la marge basse de la grille est réduite
+        # de 4 px en fin d'initialisation, donc la hauteur du panneau est stable.
+        layout.setVerticalSpacing(2)
         self.output_dir_edit = QLineEdit()
         self.output_dir_edit.setPlaceholderText(
             "Dossier d'export (défaut : <source>/_prep/reports/)"
@@ -53,12 +77,25 @@ class ReportExportPanel(QGroupBox):
         layout.addWidget(self.output_dir_edit, 0, 1)
         layout.addWidget(browse, 0, 2)
 
-        self.inventory_checkbox = QCheckBox("Inclure l'inventaire détaillé (.csv)")
+        self.inventory_checkbox = QCheckBox(
+            "Inclure l'inventaire tabulaire détaillé (.csv)"
+        )
+        self.inventory_checkbox.setToolTip(_INVENTORY_TOOLTIP)
         set_neutral_checkbox_style(
             self.inventory_checkbox, "reportInventoryCheckbox"
         )
         self.inventory_checkbox.setChecked(False)
-        layout.addWidget(self.inventory_checkbox, 1, 0, 1, 2)
+        layout.setRowMinimumHeight(1, 28)
+        layout.addWidget(self.inventory_checkbox, 1, 0, 1, 2, Qt.AlignBottom)
+
+        self.json_checkbox = QCheckBox(
+            "Inclure l'export des données structurées JSON (.json)"
+        )
+        self.json_checkbox.setToolTip(_JSON_TOOLTIP)
+        set_neutral_checkbox_style(self.json_checkbox, "reportJsonCheckbox")
+        self.json_checkbox.setChecked(False)
+        layout.setRowMinimumHeight(2, 28)
+        layout.addWidget(self.json_checkbox, 2, 0, 1, 2, Qt.AlignBottom)
 
         self.stale_warning_label = QLabel("")
         self.stale_warning_label.setObjectName("reportStaleWarning")
@@ -67,11 +104,23 @@ class ReportExportPanel(QGroupBox):
             "QLabel#reportStaleWarning { color: #f0b429; background: transparent; }"
         )
         self.stale_warning_label.hide()
-        layout.addWidget(self.stale_warning_label, 2, 0, 1, 3)
+        layout.addWidget(self.stale_warning_label, 3, 0, 1, 3)
 
         self.export_button = accent(QPushButton("Exporter le rapport"))
+        self.export_button.setToolTip(_EXPORT_TOOLTIP)
         self.export_button.clicked.connect(self._export_report)
-        layout.addWidget(self.export_button, 3, 2)
+        layout.addWidget(self.export_button, 4, 2)
+
+        # Compense les +2 px des deux lignes de cases (4 px au total) en
+        # réduisant d'autant la marge basse de la grille : le panneau garde
+        # exactement sa hauteur.
+        margins = layout.contentsMargins()
+        layout.setContentsMargins(
+            margins.left(),
+            margins.top(),
+            margins.right(),
+            max(0, margins.bottom() - 4),
+        )
 
     def _resolve_default_output_dir(self, source: Path) -> Path:
         raw = "_prep/reports"
@@ -115,9 +164,14 @@ class ReportExportPanel(QGroupBox):
             self.stale_warning_label.clear()
             self.stale_warning_label.hide()
 
+    def _export_tooltip(self) -> str:
+        if self._preparation_applied:
+            return _EXPORT_TOOLTIP_PREPARED
+        return _EXPORT_TOOLTIP
+
     def _set_export_enabled(self, enabled: bool, tooltip: str) -> None:
         self.export_button.setEnabled(bool(enabled))
-        self.export_button.setToolTip("" if enabled else tooltip)
+        self.export_button.setToolTip(self._export_tooltip() if enabled else tooltip)
 
     def reset(self) -> None:
         """Vide le chemin d'export et masque le panneau."""
@@ -133,7 +187,7 @@ class ReportExportPanel(QGroupBox):
             self.output_dir_edit.setText(folder)
 
     def _build_export_confirmation_text(
-        self, output_dir: Path, include_inventory: bool
+        self, output_dir: Path, include_inventory: bool, include_json: bool
     ) -> str:
         lines = [
             "Confirmer l'export du rapport d'analyse ?",
@@ -145,8 +199,11 @@ class ReportExportPanel(QGroupBox):
             "AAAA-MM-JJ_HHhMMmSSs) :",
             "",
             "• report_<dataset>_<horodatage>.html",
-            "• report_<dataset>_<horodatage>.json",
         ]
+        if include_json:
+            lines.append("• report_<dataset>_<horodatage>.json")
+        else:
+            lines.append("• Export JSON : non inclus (case décochée)")
         if include_inventory:
             lines.append("• inventaire_<dataset>_<horodatage>.csv")
         else:
@@ -172,14 +229,21 @@ class ReportExportPanel(QGroupBox):
         lines = [
             "Un rapport au format HTML a été créé et exporté vers :",
             str(html_path),
-            "",
-            "• Un export JSON a également été créé : " + Path(result.json_file).name,
         ]
+        bullets: list[str] = []
+        if result.json_file is not None:
+            bullets.append(
+                "• Un export JSON a également été créé : "
+                + Path(result.json_file).name
+            )
         if result.inventory_file:
-            lines.append(
+            bullets.append(
                 "• Un inventaire .csv a été inclus : "
                 + Path(result.inventory_file).name
             )
+        if bullets:
+            lines.append("")
+            lines.extend(bullets)
         box.setText("\n".join(lines))
         ok_button = box.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
         open_button = box.addButton(
@@ -210,10 +274,13 @@ class ReportExportPanel(QGroupBox):
             )
             return
         include_inventory = self.inventory_checkbox.isChecked()
+        include_json = self.json_checkbox.isChecked()
         answer = QMessageBox.question(
             self,
             "Exporter le rapport",
-            self._build_export_confirmation_text(output_dir, include_inventory),
+            self._build_export_confirmation_text(
+                output_dir, include_inventory, include_json
+            ),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
@@ -230,6 +297,7 @@ class ReportExportPanel(QGroupBox):
                 output_dir,
                 self._session.config,
                 include_inventory=include_inventory,
+                include_json=include_json,
                 preparation_applied=self._preparation_applied,
             )
         except Exception as exc:  # noqa: BLE001

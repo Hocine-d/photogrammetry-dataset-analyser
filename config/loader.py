@@ -30,7 +30,8 @@ LOGGER = logging.getLogger(__name__)
 SETTINGS_FILENAME = "settings.json"
 
 _LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
-_READ_CHECK_MODES = frozenset({"full", "header"})
+_READ_CHECK_MODES = frozenset({"auto", "full", "header"})
+_EXIFTOOL_READ_TRANSPORTS = frozenset({"stay_open", "batch"})
 _INTEGRITY_MODES = frozenset({"partial", "full"})
 _FORBIDDEN_NAME_CHARS = frozenset('<>:"|?*')
 _WINDOWS_RESERVED_STEMS = frozenset(
@@ -454,12 +455,23 @@ def _validate_analysis(analysis: Mapping[str, Any]) -> None:
         )
     _check_enum_str(analysis, "analysis", "read_check_mode", _READ_CHECK_MODES)
     _check_optional_positive_int(analysis, "analysis", "max_workers")
+    _check_optional_positive_int(analysis, "analysis", "io_workers")
 
 
 def _validate_exiftool(exiftool: Mapping[str, Any]) -> None:
     _check_positive_int(exiftool, "exiftool", "batch_size")
     _check_positive_number(exiftool, "exiftool", "timeout_seconds", strict=True)
     _check_positive_number(exiftool, "exiftool", "write_timeout_seconds", strict=True)
+    _check_enum_str(exiftool, "exiftool", "read_transport", _EXIFTOOL_READ_TRANSPORTS)
+    _check_optional_positive_int(exiftool, "exiftool", "read_workers")
+    _check_optional_positive_int(exiftool, "exiftool", "write_workers")
+    _check_positive_int(exiftool, "exiftool", "read_chunk_size")
+    if exiftool["read_chunk_size"] > 2000:
+        raise ConfigError(
+            "Configuration invalide : exiftool.read_chunk_size ne doit pas dépasser 2000, "
+            f"lu : {exiftool['read_chunk_size']!r}."
+        )
+    _check_positive_number(exiftool, "exiftool", "stay_open_timeout_seconds", strict=True)
 
 
 def _validate_preparation(preparation: Mapping[str, Any]) -> None:

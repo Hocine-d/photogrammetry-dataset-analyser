@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from core.models import GpsState, ReadResult, Severity
+from core.models import GpsState, ReadResult, Scope, Severity
 from rules.image_rules import (
     ApertureHighRule,
     ExifWarningRule,
+    FlashFiredRule,
     GpsIncompleteRule,
     IsoHighRule,
     SlowShutterRule,
@@ -150,6 +151,36 @@ class TestSlowShutterRule:
             stats=make_stats(exposure_time_median_s=0.01, exposure_time_sample_count=10),
         )
         assert len(SlowShutterRule().evaluate(context)) == 1
+
+
+class TestFlashFiredRule:
+    def test_reports_only_fired_flash(self) -> None:
+        context = make_context(
+            photos=(
+                make_photo("fired.jpg", flash_fired=True),
+                make_photo("not_fired.jpg", flash_fired=False),
+                make_photo("unknown.jpg", flash_fired=None),
+            )
+        )
+        findings = FlashFiredRule().evaluate(context)
+        assert len(findings) == 1
+        finding = findings[0]
+        assert finding.rule_id == "flash_fired"
+        assert finding.severity == Severity.INFORMATION
+        assert finding.scope == Scope.PHOTO
+        assert finding.affected_files == ("fired.jpg",)
+        assert finding.details == {"flash_fired": True}
+        assert finding.message
+        assert finding.recommendation
+
+    def test_non_fired_and_unknown_flash_are_ignored(self) -> None:
+        context = make_context(
+            photos=(
+                make_photo("a.jpg", flash_fired=False),
+                make_photo("b.jpg", flash_fired=None),
+            )
+        )
+        assert FlashFiredRule().evaluate(context) == ()
 
 
 class TestGpsIncompleteRule:

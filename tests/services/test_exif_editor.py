@@ -280,7 +280,16 @@ def test_export_gps_batches_and_invalid_batch_size(tmp_path: Path) -> None:
     summary = export_gps(tmp_path, cfg, client)
 
     assert summary.export_file is not None
-    assert [len(paths) for paths, _args in client.read_calls] == [2, 2, 1]
+    assert sorted(len(paths) for paths, _args in client.read_calls) == [1, 2, 2]
+
+    # Mode explicite à 1 worker de lecture : ordre de lots strict.
+    cfg_serial = default_config()
+    cfg_serial["exiftool"]["read_workers"] = 1
+    serial_client = _fake_client(batch_size=2)
+    (tmp_path / "_prep").rename(tmp_path / "_prep_saved")
+    summary_serial = export_gps(tmp_path, cfg_serial, serial_client)
+    assert summary_serial.export_file is not None
+    assert [len(paths) for paths, _args in serial_client.read_calls] == [2, 2, 1]
 
     # batch_size invalide -> repli sûr sans boucle infinie
     for bad_batch_size in (0, -3, "x", True, None):
@@ -289,11 +298,11 @@ def test_export_gps_batches_and_invalid_batch_size(tmp_path: Path) -> None:
         assert summary_bad.export_file is not None
         assert sum(len(paths) for paths, _args in client_bad.read_calls) == 5
 
-    # Annulation entre deux lots de lecture (après réception du 1er lot)
+    # Annulation entre deux lots de lecture (après réception du 1er lot, séquentiel)
     batch_client = _fake_client(batch_size=2)
     cancelled = export_gps(
         tmp_path,
-        cfg,
+        cfg_serial,
         batch_client,
         cancel_check=lambda: len(batch_client.read_calls) >= 1,
     )
@@ -846,7 +855,12 @@ def test_strip_gps_workflow_no_gps_residual_makernotes_and_stderr_priority(
     assert "intervention manuelle" in rows["maker.jpg"]["operation_error"]
     assert any("modifié malgré l'échec signalé" in r.message for r in caplog.records)
 
-    cmd_ok = client.stay_open_sessions[0].commands[-1]
+    cmd_ok = [
+        c
+        for s in client.stay_open_sessions
+        for c in s.commands
+        if "-overwrite_original" in c and Path(c[-1]).name == "ok.tif"
+    ][-1]
     assert "-overwrite_original" in cmd_ok
     assert "-gps:all=" in cmd_ok
     assert "-XMP-exif:GPSLatitude=" in cmd_ok
@@ -901,8 +915,13 @@ def test_strip_gps_pre_read_errors_fail_only_affected_files(tmp_path: Path) -> N
         assert "lecture préalable" in rows[name]["operation_error"]
         assert rows[name]["fingerprint_before"] == ""
         assert rows[name]["fingerprint_after"] == ""
-    commands = client.stay_open_sessions[0].commands
-    assert [Path(command[-1]).name for command in commands] == ["ok.jpg"]
+    write_commands = [
+        c
+        for s in client.stay_open_sessions
+        for c in s.commands
+        if "-overwrite_original" in c
+    ]
+    assert [Path(command[-1]).name for command in write_commands] == ["ok.jpg"]
 
 
 def test_strip_gps_residual_truncates_many_tags_and_keeps_stderr_error(
@@ -932,6 +951,21 @@ def test_strip_gps_residual_truncates_many_tags_and_keeps_stderr_error(
     assert "Error: write blocked" in row["operation_error"]
     assert "(+4)" in row["operation_error"]
     assert len(row["operation_error"]) <= 200
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("GPSLatitude", True),
+        ("gpslatitude", True),
+        ("AbsoluteAltitude", True),
+        ("absolutealtitude", True),
+        ("ABSOLUTEALTITUDE", True),
+        ("DateTimeOriginal", False),
+    ],
+)
+def test_is_location_tag_is_case_insensitive(name: str, expected: bool) -> None:
+    assert exif_editor._is_location_tag(name) is expected
 
 
 @pytest.mark.parametrize(
@@ -1020,6 +1054,8 @@ def test_strip_gps_timeout_on_verify_restarts_once_and_continues(
     tmp_path: Path,
 ) -> None:
     cfg = default_config()
+    cfg["exiftool"]["read_workers"] = 1
+    cfg["exiftool"]["write_workers"] = 1
     for name in ("a.jpg", "b.jpg"):
         (tmp_path / name).write_bytes(f"data-{name}".encode())
 
@@ -1060,6 +1096,8 @@ def test_strip_gps_timeout_on_verify_restarts_once_and_continues(
 
 def test_strip_gps_timeout_restarts_once_and_continues(tmp_path: Path) -> None:
     cfg = default_config()
+    cfg["exiftool"]["read_workers"] = 1
+    cfg["exiftool"]["write_workers"] = 1
     for name in ("a.jpg", "b.jpg"):
         (tmp_path / name).write_bytes(f"data-{name}".encode())
 
@@ -1094,6 +1132,8 @@ def test_strip_gps_timeout_restarts_once_and_continues(tmp_path: Path) -> None:
 
 def test_strip_gps_timeout_stops_on_second_timeout(tmp_path: Path) -> None:
     cfg = default_config()
+    cfg["exiftool"]["read_workers"] = 1
+    cfg["exiftool"]["write_workers"] = 1
     for name in ("p1.jpg", "p2.jpg", "p3.jpg"):
         (tmp_path / name).write_bytes(f"data-{name}".encode())
 
@@ -1138,6 +1178,8 @@ def test_strip_gps_restarts_after_mid_batch_process_crash_and_stops_if_restart_f
     tmp_path: Path,
 ) -> None:
     cfg = default_config()
+    cfg["exiftool"]["read_workers"] = 1
+    cfg["exiftool"]["write_workers"] = 1
     for name in ("a.jpg", "b.jpg"):
         (tmp_path / name).write_bytes(f"data-{name}".encode())
 
@@ -1266,9 +1308,12 @@ def test_strip_gps_start_failure_pre_read_failure_and_cancellations(
         return [{"SourceFile": str(p)} for p in paths]
 
     between_client = _fake_client(read_handler=read_between)
+    cfg_serial = default_config()
+    cfg_serial["exiftool"]["read_workers"] = 1
+    cfg_serial["exiftool"]["write_workers"] = 1
     s_between = strip_gps(
         tmp_path,
-        cfg,
+        cfg_serial,
         between_client,
         cancel_check=lambda: len(done) >= 1,
         callbacks=ExifEditCallbacks(on_file_processed=lambda rel, *_: done.append(rel)),
@@ -1437,8 +1482,13 @@ def test_strip_all_pre_read_errors_fail_without_writing(tmp_path: Path) -> None:
         assert "lecture préalable" in rows[name]["operation_error"]
         assert rows[name]["fingerprint_before"] == ""
         assert rows[name]["fingerprint_after"] == ""
-    commands = client.stay_open_sessions[0].commands
-    assert [Path(command[-1]).name for command in commands] == ["ok.jpg"]
+    write_commands = [
+        c
+        for s in client.stay_open_sessions
+        for c in s.commands
+        if "-overwrite_original" in c
+    ]
+    assert [Path(command[-1]).name for command in write_commands] == ["ok.jpg"]
 
 
 def test_strip_all_pre_read_failure_and_no_supported_files(tmp_path: Path) -> None:
@@ -1689,3 +1739,238 @@ def test_read_gps_csv_filters_absent_unknown_and_empty_paths(tmp_path: Path) -> 
     rows = read_gps_csv(path)
     assert set(rows) == {"a.jpg", "d.jpg"}
     assert rows["d.jpg"]["gps_state"] == GPS_STATE_INCOMPLETE
+
+
+
+# ---------------------------------------------------------------------------
+# Parallélisme Lot 2 : vérification sur -stay_open et budget global de relance
+# ---------------------------------------------------------------------------
+
+
+def test_strip_gps_parallel_workers_really_parallel_and_complete_journal(
+    tmp_path: Path,
+) -> None:
+    import threading
+    import time
+
+    count = 40
+    for i in range(count):
+        (tmp_path / f"f{i:03d}.jpg").write_bytes(f"img-{i}".encode())
+
+    lock = threading.Lock()
+    stripped: set[str] = set()
+    active_writes = 0
+    peak_writes = 0
+
+    def read_handler(paths: list[Path], _args: tuple[str, ...]):
+        out = []
+        with lock:
+            for p in paths:
+                if p.name in stripped:
+                    out.append({"SourceFile": str(p)})
+                else:
+                    out.append(
+                        {
+                            "SourceFile": str(p),
+                            "EXIF:GPSLatitude": 48.0,
+                            "EXIF:GPSLongitude": 2.0,
+                        }
+                    )
+        return out
+
+    def stay_handler(cmd: list[str]):
+        nonlocal active_writes, peak_writes
+        target = Path(cmd[-1])
+        with lock:
+            active_writes += 1
+            peak_writes = max(peak_writes, active_writes)
+        try:
+            time.sleep(0.015)
+            with lock:
+                stripped.add(target.name)
+            return StayOpenResult(output="1 image files updated", stderr="")
+        finally:
+            with lock:
+                active_writes -= 1
+
+    client = _fake_client(
+        read_handler=read_handler,
+        stay_open_factory=lambda: FakeStayOpenProcess(handler=stay_handler),
+    )
+    cfg = default_config()
+    cfg["exiftool"]["write_workers"] = 4
+    cfg["exiftool"]["read_workers"] = 1
+
+    summary = strip_gps(tmp_path, cfg, client)
+    assert summary.processed_count == count
+    assert summary.failed_count == 0
+    assert summary.unprocessed_files == ()
+    assert summary.global_error == ""
+    assert peak_writes > 1
+
+    journal_rows = read_mapping_csv(summary.mapping_file)
+    rel_paths = [r["relative_path"] for r in journal_rows]
+    assert len(rel_paths) == count
+    assert len(set(rel_paths)) == count
+    assert all(r["operation_result"] == RESULT_DONE for r in journal_rows)
+
+
+def test_strip_gps_parallel_global_restart_budget_is_bounded(
+    tmp_path: Path,
+) -> None:
+    count = 10
+    for i in range(count):
+        (tmp_path / f"t{i:02d}.jpg").write_bytes(f"t-{i}".encode())
+
+    def read_handler(paths: list[Path], _args: tuple[str, ...]):
+        return [{"SourceFile": str(p), "EXIF:GPSLatitude": 1.0} for p in paths]
+
+    def stay_handler(cmd: list[str]):
+        raise ExifToolTimeoutError("timeout permanent")
+
+    client = _fake_client(
+        read_handler=read_handler,
+        stay_open_factory=lambda: FakeStayOpenProcess(handler=stay_handler),
+    )
+    cfg = default_config()
+    cfg["exiftool"]["write_workers"] = 3
+    cfg["exiftool"]["read_workers"] = 1
+
+    summary = strip_gps(tmp_path, cfg, client)
+    assert summary.global_error != ""
+    assert "interrompue" in summary.global_error
+    assert summary.processed_count == 0
+
+    journal_rows = read_mapping_csv(summary.mapping_file)
+    handled = {r["relative_path"] for r in journal_rows}
+    assert len(handled) == len(journal_rows)
+    unprocessed = set(summary.unprocessed_files)
+    assert handled.isdisjoint(unprocessed)
+    assert handled | unprocessed == {f"t{i:02d}.jpg" for i in range(count)}
+    write_sessions = [
+        s
+        for s in client.stay_open_sessions
+        if any("-overwrite_original" in c for c in getattr(s, "commands", []))
+    ]
+    assert len(write_sessions) <= 4
+
+
+def test_export_gps_parallel_matches_serial_output(tmp_path: Path) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    for folder in (dir_a, dir_b):
+        folder.mkdir()
+        for i in range(35):
+            (folder / f"g{i:02d}.jpg").write_bytes(f"x-{i}".encode())
+
+    def make_client():
+        metadata = {}
+        for i in range(35):
+            if i % 5 == 0:
+                metadata[f"g{i:02d}.jpg"] = {
+                    "GPSLatitude": 45.123456,
+                    "GPSLongitude": 5.123456,
+                    "Make": "Canon",
+                    "Model": "R5",
+                }
+            elif i % 5 == 1:
+                metadata[f"g{i:02d}.jpg"] = {"GPSAltitude": 12.0}
+            else:
+                metadata[f"g{i:02d}.jpg"] = {"Make": "Nikon"}
+        return _fake_client(metadata_by_name=metadata, batch_size=7)
+
+    cfg_a = default_config()
+    cfg_a["exiftool"]["read_workers"] = 1
+    cfg_b = default_config()
+    cfg_b["exiftool"]["read_workers"] = 4
+
+    s_a = export_gps(dir_a, cfg_a, make_client())
+    s_b = export_gps(dir_b, cfg_b, make_client())
+    assert s_a.export_file is not None and s_b.export_file is not None
+
+    def data_rows(path: Path) -> list[list[str]]:
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
+            raw = list(csv.reader(fh))
+        # Colonnes 0 (dataset) et 1 (exported_at) exclues de la comparaison.
+        return [r[2:] for r in raw]
+
+    assert data_rows(s_a.export_file) == data_rows(s_b.export_file)
+
+    j_a = {
+        r["relative_path"]: {k: v for k, v in r.items() if k != "timestamp"}
+        for r in read_mapping_csv(s_a.mapping_file)
+    }
+    j_b = {
+        r["relative_path"]: {k: v for k, v in r.items() if k != "timestamp"}
+        for r in read_mapping_csv(s_b.mapping_file)
+    }
+    assert j_a == j_b
+
+
+@pytest.mark.skipif(
+    __import__(
+        "readers.exiftool_client", fromlist=["find_exiftool"]
+    ).find_exiftool() is None,
+    reason="ExifTool embarqué absent",
+)
+def test_strip_gps_real_exiftool_spawns_no_process_per_file_for_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from PIL import Image
+
+    from readers import exiftool_client as client_mod
+    from readers.exiftool_client import find_exiftool
+
+    n_files = 24
+    paths = []
+    for i in range(n_files):
+        p = tmp_path / f"real_{i:02d}.jpg"
+        Image.new("RGB", (48, 32), (100, 120, 140)).save(p, quality=85)
+        paths.append(p)
+
+    client = exif_editor.ExifToolClient.from_config({})
+    assert client.available and find_exiftool() is not None
+
+    # Injection initiale du même tag GPS sur les 24 fichiers en UNE seule commande.
+    client.run_write_batch([
+        [
+            "-charset", "filename=utf8", "-overwrite_original",
+            "-GPSLatitude=44.8378", "-GPSLongitude=-0.5792",
+            *[str(p) for p in paths],
+        ]
+    ])
+    pre = client.read_json_batch(
+        [paths[0]], extra_args=["-GPSLatitude", "-GPSLongitude"]
+    )
+    assert "GPSLatitude" in pre[0], pre
+
+    popen_count = 0
+    real_popen = subprocess.Popen
+
+    def counting_popen(*args, **kwargs):
+        nonlocal popen_count
+        popen_count += 1
+        return real_popen(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(client_mod.subprocess, "Popen", counting_popen)
+        cfg = default_config()
+        cfg["exiftool"]["write_workers"] = 3
+        cfg["exiftool"]["read_workers"] = 2
+        summary = strip_gps(tmp_path, cfg, client)
+
+    assert summary.global_error == ""
+    assert summary.failed_count == 0
+    assert summary.processed_count == n_files
+    assert summary.unprocessed_files == ()
+    # Pool : quelques processus persistants seulement, pas un par fichier.
+    assert popen_count < n_files // 2, f"Trop de processus lancés : {popen_count}"
+
+    post = client.read_json_batch(
+        paths[:5], extra_args=["-GPSLatitude", "-GPSLongitude"]
+    )
+    for obj in post:
+        assert "GPSLatitude" not in obj and "GPSLongitude" not in obj

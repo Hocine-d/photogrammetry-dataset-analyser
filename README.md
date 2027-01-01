@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/Hocine-d/photogrammetry-dataset-analyser/actions/workflows/tests.yml"><img src="https://github.com/Hocine-d/photogrammetry-dataset-analyser/actions/workflows/tests.yml/badge.svg?branch=main" alt="Tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.9.0-blue" alt="Version 0.9.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.10.0-blue" alt="Version 0.10.0"></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python 3.11+">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Licence Apache 2.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%2064--bit-lightgrey" alt="Plateforme : Windows 10/11 64 bits">
@@ -69,7 +69,7 @@ dans [`Graphics/report_anonyme.html`](Graphics/report_anonyme.html).
 
 - **Analyse complète** : scan non récursif de la racine, EXIF par lots via
   ExifTool, contrôle Pillow sous budget mémoire configurable, doublons exacts en
-  3 passes et **26 règles de signalement** (6 photo, 20 dataset ; *Information* →
+  3 passes et **27 règles de signalement** (7 photo, 20 dataset ; *Information* →
   *Problématique*).
 - **5 vues interactives** : Tableau, Galerie, Frise temporelle, Carte GPS et
   Profil du dataset ; filtres croisés (règle, niveau, appareil, focale,
@@ -79,8 +79,9 @@ dans [`Graphics/report_anonyme.html`](Graphics/report_anonyme.html).
   ou noms d'origine conservés, plan figé (`_prep/preparation_plan.json`), journal
   (`_prep/rename_mapping.csv`), manifeste (`_prep/preparation_manifest.json`),
   reprise vérifiée et rollback.
-- **Rapports prêts à partager** : HTML autonome, JSON (schéma v2) et inventaire
-  CSV optionnel dès la fin de l'analyse, **sans les coordonnées GPS**.
+- **Rapports prêts à partager** : HTML autonome, avec inventaire CSV et export
+  JSON (schéma v1) optionnels dès la fin de l'analyse, **sans les coordonnées
+  GPS**.
 - **Intégration Agisoft Metashape** : détection automatique, création de projet
   headless par lots, ouverture et suivi d'un projet `.psx` existant.
 - **Module EXIF / GPS** : export GPS en lecture seule
@@ -127,7 +128,7 @@ python main.py
 
 ### Moteur sans interface
 
-Analyse de la racine et export d'un rapport JSON v2 (coordonnées GPS exclues) :
+Analyse de la racine et export d'un rapport JSON v1 (coordonnées GPS exclues) :
 
 ```powershell
 python -m core.analysis_engine <dossier> --json rapport.json
@@ -177,7 +178,7 @@ distribution officielle sur <https://exiftool.org/>).
 
 ## État du projet et limites connues
 
-- **Version 0.9.0**, première version publiée ; les évolutions sont consignées
+- **Version 0.10.0**, dernière version publiée ; les évolutions sont consignées
   dans [`CHANGELOG.md`](CHANGELOG.md).
 - **Pas d'installateur ni de paquet `pip`** : lancement depuis les sources
   uniquement (`python main.py`).
@@ -185,7 +186,7 @@ distribution officielle sur <https://exiftool.org/>).
   10/11 64 bits ; hors Windows, `exiftool` doit être présent dans le `PATH`.
 - **Metashape requis** pour l'intégration Metashape (non fourni).
 - **Dette de typage** : `mypy` est bloquant sur la production non-Qt
-  (37 fichiers) ; la dette restante concerne les stubs PySide6 dans `tests/`
+  (41 fichiers) ; la dette restante concerne les stubs PySide6 dans `tests/`
   (contrôle informatif en CI) et `gui/`.
 - **Empreinte partielle par défaut** : voir la note ci-dessus.
 
@@ -195,10 +196,10 @@ Les rapports de bogues et propositions d'amélioration sont bienvenus via les
 [issues](https://github.com/Hocine-d/photogrammetry-dataset-analyser/issues).
 
 CI GitHub Actions sous Windows (Python 3.11 à 3.14) : suite complète avec
-couverture (environ 1 500 tests, ~94 % sur `config/`, `core/`, `readers/`,
+couverture (1 963 tests, ~93 % sur `config/`, `core/`, `readers/`,
 `rules/`, `services/` et `gui/`), 5 répétitions des tests Qt sensibles, `ruff`
 bloquant et `mypy` bloquant sur `config/ core/ readers/ rules/ services/`
-(37 fichiers ; contrôle `tests/` informatif).
+(41 fichiers ; contrôle `tests/` informatif).
 
 ```powershell
 pip install -r requirements.txt -r requirements-dev.txt

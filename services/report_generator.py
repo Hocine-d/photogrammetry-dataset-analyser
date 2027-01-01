@@ -7,7 +7,8 @@ tableau de bord. Il produit, dans un même dossier :
   externe), dont le rendu est dans ``services.report_html`` (tableau de
   bord, signalements des photographies, profil du dataset, chronologie,
   table filtrable) ;
-- un JSON de traçabilité, sérialisé par ``core.report_serialization`` ;
+- un JSON de traçabilité, sérialisé par ``core.report_serialization``,
+  optionnel ;
 - un inventaire CSV image par image, optionnel.
 
 Les coordonnées GPS sont exclues de tous les exports : aucun CSV de
@@ -62,7 +63,8 @@ INVENTORY_COLUMNS = (
     "width_effective", "height_effective", "orientation", "read_result", "read_error",
     "integrity_fingerprint", "quick_hash", "sha256_full", "camera_make", "camera_model",
     "lens_model", "focal_length_mm", "focal_length_35mm", "aperture_f", "iso",
-    "exposure_time_s", "datetime_original", "has_gps", "white_balance", "status", "findings",
+    "exposure_time_s", "datetime_original", "has_gps", "white_balance",
+    "flash_fired", "status", "findings",
 )
 
 
@@ -70,15 +72,15 @@ INVENTORY_COLUMNS = (
 class ExportResult:
     """Fichiers produits par un export.
 
-    ``inventory_file`` vaut ``None`` si l'inventaire n'est pas produit.
-    ``total_rows`` est le nombre de photographies du rapport ;
-    ``truncated_rows`` vaut ``min(total_rows, max_rows)``, soit la
-    taille plafonnée de la table HTML : ce n'est pas le nombre de
-    lignes retirées.
+    ``json_file`` et ``inventory_file`` valent ``None`` si le JSON ou
+    l'inventaire ne sont pas produits. ``total_rows`` est le nombre de
+    photographies du rapport ; ``truncated_rows`` vaut
+    ``min(total_rows, max_rows)``, soit la taille plafonnée de la table
+    HTML : ce n'est pas le nombre de lignes retirées.
     """
 
     html_file: Path
-    json_file: Path
+    json_file: Path | None
     inventory_file: Path | None
     truncated_rows: int
     total_rows: int
@@ -751,6 +753,7 @@ def build_inventory_csv(report: DatasetReport, statuses: Mapping[str, str]) -> b
             photo.datetime_original.isoformat() if photo.datetime_original else "",
             "true" if photo.has_gps else "false",
             photo.white_balance or "",
+            "" if photo.flash_fired is None else ("true" if photo.flash_fired else "false"),
             statuses.get(photo.relative_path, PhotoStatus.TO_REVIEW.value),
             ";".join(findings_by_photo.get(photo.relative_path, ())),
         ])
@@ -846,18 +849,21 @@ def export_bundle(
     config: Mapping[str, Any],
     include_inventory: bool = True,
     *,
+    include_json: bool = True,
     preparation_applied: bool = False,
 ) -> ExportResult:
-    """Exporte le bundle complet dans ``output_dir``.
+    """Exporte le bundle demandé dans ``output_dir``.
 
     Crée le dossier si besoin et journalise un avertissement si l'espace
     libre est faible, sans bloquer. Écrit toujours
-    ``report_<dataset>_<AAAA-MM-JJ_HHhMMmSSs>.html`` et ``.json`` puis, si
-    ``include_inventory``, ``inventaire_<dataset>_<AAAA-MM-JJ_HHhMMmSSs>.csv`` ;
-    ``<dataset>`` est ``report.default_dataset_name`` assaini. L'horodatage
-    est calculé une seule fois pour les trois fichiers. Des exports à des
-    horodatages différents cohabitent (aucun ancien export n'est supprimé) ;
-    seuls des fichiers portant exactement le même horodatage sont écrasés
+    ``report_<dataset>_<AAAA-MM-JJ_HHhMMmSSs>.html``, puis
+    ``report_<dataset>_<AAAA-MM-JJ_HHhMMmSSs>.json`` si ``include_json``,
+    puis ``inventaire_<dataset>_<AAAA-MM-JJ_HHhMMmSSs>.csv`` si
+    ``include_inventory`` ; ``<dataset>`` est
+    ``report.default_dataset_name`` assaini. L'horodatage est calculé une
+    seule fois pour les fichiers produits. Des exports à des horodatages
+    différents cohabitent (aucun ancien export n'est supprimé) ; seuls des
+    fichiers portant exactement le même horodatage sont écrasés
     atomiquement après génération complète des contenus. ``config`` n'est
     lue que pour ``report.html_table_max_rows`` (1000 par défaut). Aucun
     CSV de géolocalisation n'est produit : les coordonnées GPS sont exclues
@@ -874,7 +880,11 @@ def export_bundle(
     stamp = _file_timestamp()
 
     html_file = output_dir / f"report_{dataset_name}_{stamp}.html"
-    json_file = output_dir / f"report_{dataset_name}_{stamp}.json"
+    json_file = (
+        output_dir / f"report_{dataset_name}_{stamp}.json"
+        if include_json
+        else None
+    )
     inventory_file = (
         output_dir / f"inventaire_{dataset_name}_{stamp}.csv"
         if include_inventory
@@ -887,15 +897,19 @@ def export_bundle(
         max_rows,
         preparation_applied=preparation_applied,
     ).encode("utf-8")
-    json_payload = report_to_json(
-        report, statuses=statuses, include_gps=False, include_inventory_csv=include_inventory
-    )
-    json_bytes = json.dumps(json_payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
 
-    entries: list[tuple[Path, bytes]] = [
-        (html_file, html_bytes),
-        (json_file, json_bytes),
-    ]
+    entries: list[tuple[Path, bytes]] = [(html_file, html_bytes)]
+    if json_file is not None:
+        json_payload = report_to_json(
+            report,
+            statuses=statuses,
+            include_gps=False,
+            include_inventory_csv=include_inventory,
+        )
+        json_bytes = json.dumps(
+            json_payload, ensure_ascii=False, indent=2, allow_nan=False
+        ).encode("utf-8")
+        entries.append((json_file, json_bytes))
     if inventory_file is not None:
         entries.append((inventory_file, build_inventory_csv(report, statuses)))
 

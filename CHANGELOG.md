@@ -4,6 +4,121 @@ Toutes les évolutions notables de ce projet sont consignées dans ce fichier.
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le
 versionnage respecte [Semantic Versioning](https://semver.org/lang/fr/).
 
+## [0.10.0] - 2026-12-31
+
+### Ajouté
+
+- Panneau Metashape : une ligne « Cette machine : … » et un bouton `Actualiser`
+  indiquent le processeur, la mémoire vive, la version de Windows, l'espace
+  disque libre et la configuration GPU utilisée par Metashape (ou détectée par
+  Windows). L'affichage ne bloque pas l'interface ni les opérations en cours.
+- Carte GPS : deux nouveaux sélecteurs.
+  - `Session` isole une session de prise de vue, avec la même numérotation que
+    le reste de l'application après filtrage ; le pied de la carte et l'export
+    PNG indiquent la session affichée.
+  - `Étiquettes` affiche sur chaque point une information au choix (aucune,
+    ordre, nom du fichier, altitude ou heure), sans chevauchement ;
+    l'affichage de l'ordre est masqué si le dossier mélange des dates avec et
+    sans fuseau.
+  La palette de couleurs est désormais fixée à « Spectral ».
+- Nouvelle règle « Flash déclenché » (niveau d'information) : elle repère les
+  photos prises avec le flash et les signale dans l'application, la fiche de
+  détail, le rapport JSON (`flash_fired`), le tableau HTML et l'inventaire CSV
+  (qui gagne une 28e colonne). Les photos sans flash ou sans information ne
+  sont pas signalées.
+- Export JSON facultatif : une case décochée par défaut, placée sous la case
+  CSV, permet de choisir si le fichier JSON est produit. Le rapport HTML reste
+  toujours exporté et le CSV reste indépendant ; la confirmation et le bilan
+  final précisent si le JSON a été inclus.
+- Numéro de départ configurable pour le renommage des photos (panneau
+  « Préparer le dataset ») : de 0 à 999 999, 1 par défaut, remis à 1 à chaque
+  nouvelle analyse. L'aperçu et la confirmation indiquent la plage finale.
+- Bouton « Tout réinitialiser » dans les paramètres : remet aux valeurs par
+  défaut les 20 champs des trois onglets configurables, sans toucher aux autres
+  clés ni au fichier tant que `OK` n'est pas validé. Le bouton est grisé
+  lorsque les champs sont déjà aux valeurs par défaut.
+- Frise temporelle :
+  - Un bouton `Fuseau` permet de basculer entre les dates avec et sans fuseau
+    lorsqu'un dossier mélange les deux ; elles ne sont plus comparées entre
+    elles. Un dossier homogène garde l'interface habituelle.
+  - Un bouton `Session` isole une session de prise de vue et recalcule l'axe,
+    les trous et les rafales sur sa durée ; changer de fuseau ou rendre la
+    session indisponible revient à `Toutes`.
+  Chaque groupe garde son propre seuil de sessions et son réglage manuel. La
+  palette est fixée à « Spectral ».
+- **Lecture EXIF accélérée sur les gros catalogues** : plusieurs processus
+  ExifTool persistants travaillent en parallèle (jusqu'à 32 selon les
+  ressources de la machine) et sont recyclés régulièrement pour limiter la
+  mémoire. Le mode historique par lots reste disponible avec
+  `exiftool.read_transport = "batch"`, et l'annulation reste réactive.
+- **Suppression GPS / totale et export GPS plus rapides** : les vérifications
+  après écriture réutilisent la session ExifTool au lieu de relancer un
+  processus par fichier ; les écritures peuvent être parallélisées tout en
+  conservant un journal CSV unique et sécurisé ; les lectures préalables et
+  l'export GPS restent dans l'ordre attendu.
+- **Nouvelles options de configuration avancées** (`None` = automatique pour
+  les nombres de tâches) : `analysis.io_workers`, `exiftool.read_workers`,
+  `exiftool.write_workers`, `exiftool.read_chunk_size` (50),
+  `exiftool.stay_open_timeout_seconds` (30 s), `exiftool.read_transport`
+  (`"stay_open"` ou `"batch"`). `analysis.max_workers` sert de plafond global.
+
+### Corrigé
+
+- Panneau Metashape : l'affichage des informations machine est plus fiable
+  (annulation, lancement, changement de volume, chemins relatifs, GPU sous
+  Windows), et l'affichage d'un disque plein ou des unités de taille est
+  corrigé.
+- **Un incident ExifTool n'entraîne plus l'échec de tout un lot** : les
+  fichiers sains d'un lot en timeout ou incomplet sont relus en sous-groupes
+  puis individuellement. Un seul fichier pathologique ne bloque donc plus ses
+  voisins (notamment les RAW que Pillow ne sait pas lire), et l'annulation
+  répond en moins d'une seconde.
+
+### Modifié
+
+- Contrôle de lecture : nouveau mode automatique (`auto`), choisi par défaut.
+  L'application estime le temps nécessaire pour décoder toutes les photos et
+  lit seulement les en-têtes si ce temps dépasse environ 30 secondes. Les modes
+  explicites (décodage complet ou en-têtes seuls) restent prioritaires s'ils
+  sont déjà enregistrés. Le choix retenu figure dans le rapport (`read_check`),
+  sans changer la version du schéma.
+- Regroupements insensibles à la casse et aux espaces : « Auto », « auto » et
+  « AUTO » forment une seule valeur de balance des blancs dans le Profil, le
+  filtre, le rapport HTML et l'alerte de variation ; il en va de même pour le
+  filtre « Appareil » et les couleurs par appareil de la Carte GPS et de la
+  Frise. Le libellé affiché conserve l'écriture de la première photo rencontrée.
+- Les formats non décodables sont écrits en majuscules dès la lecture pour
+  éviter de faux groupes de formats.
+- Les versions de schéma du rapport JSON, du plan de préparation et du
+  manifeste de préparation sont ramenées à 1.
+- Dates et fuseaux : la Frise temporelle et les autres vues ne dépendent plus du
+  fuseau horaire de l'ordinateur. Les dates sans fuseau restent à l'heure du
+  boîtier et celles avec fuseau sont converties en UTC ; les sous-secondes sont
+  prises en compte et les dates suspectes restent signalées.
+- Seuil de sessions unifié : la Frise temporelle, la Carte GPS, le Profil du
+  dataset et le rapport HTML utilisent le même calcul automatique (au moins
+  30 minutes, ou 4 fois l'écart habituel) au lieu d'un réglage fixe de
+  15 minutes. Dans la Frise, ce seuil reste ajustable localement, n'est pas
+  modifié par le filtrage et n'affecte ni le Profil ni le rapport HTML. La
+  Carte GPS garde séparées les photos avec et sans fuseau.
+- **Traitement des gros datasets accéléré** : le nombre de tâches en parallèle
+  s'adapte à la machine et à la mémoire disponible, pour le scan des fichiers,
+  les empreintes, la détection des doublons, la préparation du renommage, le
+  décodage des images et la lecture EXIF. Les structures de fin d'analyse sont
+  précalculées hors de l'interface. L'ordre des renommages et les contrôles de
+  sécurité de la préparation restent inchangés.
+- Échanges avec ExifTool en mode `-stay_open` plus rapides : lecture par blocs,
+  moins d'attentes et gestion propre des caractères UTF-8.
+
+### Qualité
+
+- Suite de 1 963 tests (1 959 passés, 4 ignorés localement faute de privilèges
+  de liens symboliques sous Windows), couverture d'environ 93 % sur `config`,
+  `core`, `readers`, `rules`, `services` et `gui`.
+- `ruff` bloquant sur la production et les tests ; `mypy` bloquant sur les
+  41 fichiers de production non-Qt.
+- Intégration continue Windows sur Python 3.11, 3.12, 3.13 et 3.14.
+
 ## [0.9.0] - 2026-12-26
 
 Première version publiée.

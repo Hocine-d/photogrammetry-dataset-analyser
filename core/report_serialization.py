@@ -1,4 +1,4 @@
-"""Construction de la structure JSON de :class:`DatasetReport` (v2).
+"""Construction de la structure JSON de :class:`DatasetReport` (v1).
 
 Cette couche appartient au cœur : elle convertit les modèles en
 dictionnaires Python prêts pour la sérialisation JSON. Le générateur de
@@ -24,7 +24,7 @@ from core.models import (
 )
 
 #: Version du schéma du rapport JSON.
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 1
 
 
 def default_statuses(report: DatasetReport) -> dict[str, str]:
@@ -102,6 +102,7 @@ def photo_to_json(
         "gps": gps,
         "gps_state": photo.gps_state.value,
         "white_balance": photo.white_balance,
+        "flash_fired": photo.flash_fired,
         "exif_warnings": list(photo.exif_warnings),
         "status": status,
         "findings": list(rule_ids),
@@ -131,7 +132,7 @@ def report_to_json(
     include_gps: bool = False,
     include_inventory_csv: bool = True,
 ) -> dict[str, Any]:
-    """Construit le ``dict`` complet du rapport conforme au schéma v2.
+    """Construit le ``dict`` complet du rapport conforme au schéma v1.
 
     Exclut ``default_dataset_name`` des métadonnées et enregistre
     ``include_inventory_csv`` de façon purement déclarative. Si
@@ -150,11 +151,24 @@ def report_to_json(
             )
 
     severity_counts = report.counts_by_severity()
+    read_check: dict[str, Any] | None = None
+    if report.read_check is not None:
+        decision = report.read_check
+        read_check = {
+            "configured": decision.configured,
+            "effective": decision.effective,
+            "reason": decision.reason,
+            "pixel_file_count": decision.pixel_file_count,
+            "unknown_dimensions_count": decision.unknown_dimensions_count,
+            "estimated_full_seconds": round(decision.estimated_full_seconds, 3),
+            "budget_seconds": decision.budget_seconds,
+        }
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "generated_at": report.generated_at.isoformat(),
         "app_version": report.app_version,
         "analysis_config": to_plain(report.analysis_config),
+        "read_check": read_check,
         "export_options": {
             "include_gps": include_gps,
             "include_inventory_csv": include_inventory_csv,

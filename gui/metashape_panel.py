@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QShowEvent
 from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
@@ -16,6 +20,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QWidget,
 )
 
@@ -25,7 +30,7 @@ from gui.ui_helpers import ClickableLabel, accent
 from gui.worker_runner import WorkerCoordinator, WorkerTask
 from gui.workers import MetashapeWorker
 from gui.workflow_state import WorkflowUiState
-from services import metashape_launcher
+from services import machine_info, metashape_launcher
 
 LOGGER = logging.getLogger(__name__)
 
@@ -35,6 +40,8 @@ class MetashapePanel(QGroupBox):
 
     status_message = Signal(str, object)
     progress_text = Signal(str)
+    _machine_stage1_ready = Signal(object, int)
+    _machine_metashape_ready = Signal(object, int)
 
     def __init__(
         self,
@@ -59,6 +66,20 @@ class MetashapePanel(QGroupBox):
         self._project_psx: Path | None = None
         self._project_status_override: str | None = None
         self._import_log_path: Path | None = None
+        # État de la ligne « Cette machine » (lecture seule, hors WorkerCoordinator).
+        self._machine_info: machine_info.MachineInfo | None = None
+        self._machine_disk_anchor: str | None = None
+        self._machine_request_id = 0
+        self._machine_stage2_pending = False
+        self._machine_metashape_attempted = False
+        self._probe_lock = threading.Lock()
+        self._probe_spawn_lock = threading.Lock()
+        self._probe_chain_lock = threading.Lock()
+        self._probe_cancel_event: threading.Event | None = None
+        self._probe_popen: subprocess.Popen[str] | None = None
+        self._orphan_procs: list[subprocess.Popen[str]] = []
+        self._machine_stage1_ready.connect(self._on_machine_stage1)
+        self._machine_metashape_ready.connect(self._on_machine_metashape_ready)
         self._open_timer = QTimer(self)
         self._open_timer.setInterval(2000)
         self._open_timer.timeout.connect(self._poll_metashape_project)
@@ -69,6 +90,40 @@ class MetashapePanel(QGroupBox):
         self.metashape_status_label.setWordWrap(True)
         self.metashape_status_label.setStyleSheet("color: #9aa3b2;")
         layout.addWidget(self.metashape_status_label, 0, 0, 1, 2)
+
+        self.machine_info_row = QWidget(self)
+        self.machine_info_row.setObjectName("metashapeMachineInfoRow")
+        self.machine_info_row.setStyleSheet(
+            "QWidget#metashapeMachineInfoRow { background: transparent; border: none; }"
+        )
+        machine_row_layout = QHBoxLayout(self.machine_info_row)
+        machine_row_layout.setContentsMargins(0, 0, 0, 0)
+        machine_row_layout.setSpacing(8)
+        self.machine_info_label = QLabel("Cette machine : lecture des informations…")
+        self.machine_info_label.setObjectName("metashapeMachineInfo")
+        self.machine_info_label.setWordWrap(True)
+        self.machine_info_label.setTextFormat(Qt.PlainText)
+        self.machine_info_label.setStyleSheet("color: #9aa3b2;")
+        self.machine_info_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        machine_row_layout.addWidget(self.machine_info_label, 1)
+        self.machine_info_refresh_button = QPushButton("Actualiser")
+        self.machine_info_refresh_button.setObjectName("machineInfoRefreshButton")
+        self.machine_info_refresh_button.setCursor(Qt.PointingHandCursor)
+        self.machine_info_refresh_button.setFixedHeight(24)
+        self.machine_info_refresh_button.setSizePolicy(
+            QSizePolicy.Maximum, QSizePolicy.Fixed
+        )
+        self.machine_info_refresh_button.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #8ab4ff;"
+            " padding: 0 4px; text-align: right; }"
+            "QPushButton:hover { color: #b7d0ff; text-decoration: underline; }"
+            "QPushButton:disabled { color: #6b7280; }"
+        )
+        self._reset_machine_refresh_tooltip()
+        self.machine_info_refresh_button.clicked.connect(self._on_machine_refresh_clicked)
+        machine_row_layout.addWidget(self.machine_info_refresh_button, 0, Qt.AlignTop)
+        layout.addWidget(self.machine_info_row, 3, 0, 1, 2)
+
         self.metashape_project_label = QLabel("Projet : —")
         self.metashape_project_label.setWordWrap(True)
         self.metashape_project_label.setStyleSheet("color: #9aa3b2;")
@@ -98,7 +153,7 @@ class MetashapePanel(QGroupBox):
         activity_layout.addWidget(self.metashape_stage_label, 3)
         self.metashape_activity_bar.hide()
         self.metashape_stage_label.hide()
-        layout.addWidget(self.metashape_activity_row, 3, 0, 1, 2)
+        layout.addWidget(self.metashape_activity_row, 4, 0, 1, 2)
         # Alias symétriques des widgets de progression EXIF (même contrat local).
         self.metashape_progress_row = self.metashape_activity_row
         self.metashape_progress_bar = self.metashape_activity_bar
@@ -109,7 +164,7 @@ class MetashapePanel(QGroupBox):
         self.metashape_log_label.setCursor(Qt.PointingHandCursor)
         self.metashape_log_label.clicked.connect(self._open_import_log)
         self.metashape_log_label.hide()
-        layout.addWidget(self.metashape_log_label, 4, 0, 1, 2)
+        layout.addWidget(self.metashape_log_label, 5, 0, 1, 2)
 
         self.metashape_alert_label = QLabel("")
         self.metashape_alert_label.setObjectName("metashapeAlert")
@@ -119,7 +174,10 @@ class MetashapePanel(QGroupBox):
             " border-radius: 8px; padding: 6px;"
         )
         self.metashape_alert_label.hide()
-        layout.addWidget(self.metashape_alert_label, 5, 0, 1, 2)
+        layout.addWidget(self.metashape_alert_label, 6, 0, 1, 2)
+
+        # Préchauffage léger (OS uniquement, sans metashape.exe) au lancement de l'appli.
+        QTimer.singleShot(0, self._auto_preload_machine_info)
 
     def set_dataset_name_provider(self, provider: Callable[[], str]) -> None:
         """Injecte le fournisseur du nom saisi dans ``PreparationPanel`` (espace 3)."""
@@ -165,9 +223,299 @@ class MetashapePanel(QGroupBox):
         )
 
     def stop_poll(self) -> None:
-        """Arrête le timer de suivi du processus Metashape ouvert."""
+        """Arrête le timer de suivi du processus Metashape ouvert et la sonde matérielle."""
         self._open_timer.stop()
         self._project_psx = None
+        self.cancel_machine_probe(wait=True)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """Au premier affichage réel de l'espace 3, enrichit avec la vue GPU Metashape."""
+        super().showEvent(event)
+        if self.isVisible() and not self._machine_metashape_attempted:
+            self._machine_metashape_attempted = True
+            self.refresh_machine_info(include_metashape=True)
+
+    # ------------------------------------------------- infos « Cette machine »
+    def _dataset_disk_path(self) -> Path | None:
+        report = self._session.report
+        if report is None:
+            return None
+        raw = getattr(report, "source_path", None)
+        return Path(raw) if raw else None
+
+    def _reset_machine_refresh_tooltip(self) -> None:
+        self.machine_info_refresh_button.setToolTip(
+            "Relire les informations de cette machine et la configuration GPU de Metashape."
+        )
+
+    def _set_machine_refresh_idle(self) -> None:
+        self.machine_info_refresh_button.setEnabled(True)
+        self._reset_machine_refresh_tooltip()
+
+    def _auto_preload_machine_info(self) -> None:
+        """Préchargement système au lancement de l'application (sans metashape.exe)."""
+        if not self._coordinator.closing:
+            self.preload_machine_info()
+
+    def _on_machine_refresh_clicked(self) -> None:
+        self.refresh_machine_info(include_metashape=True)
+
+    def preload_machine_info(self) -> None:
+        """Collecte légère CPU/RAM/disque/GPU Windows, sans lancer Metashape."""
+        if self._coordinator.closing or self._machine_stage2_pending:
+            return
+        self._start_machine_chain(include_metashape=False)
+
+    def refresh_machine_info(self, *, include_metashape: bool = True) -> None:
+        """Relit les infos machine et, si possible, la configuration GPU Metashape."""
+        if self._coordinator.closing:
+            return
+        self._start_machine_chain(include_metashape=include_metashape)
+
+    def on_metashape_settings_changed(self) -> None:
+        """Réarme la lecture machine/GPU après un changement de chemin Metashape."""
+        self._machine_metashape_attempted = False
+        if self._coordinator.closing:
+            return
+        if self.isVisible():
+            self.refresh_machine_info(include_metashape=True)
+
+    def _start_machine_chain(self, *, include_metashape: bool) -> None:
+        # Annule une sonde précédente sans attendre son arrêt sur le thread principal.
+        self.cancel_machine_probe(wait=False)
+        disk_path = self._dataset_disk_path()
+        self._machine_disk_anchor = machine_info.disk_anchor_for(disk_path)
+        with self._probe_lock:
+            self._machine_request_id += 1
+            request_id = self._machine_request_id
+            cancel_event = threading.Event()
+            self._probe_cancel_event = cancel_event
+            self._probe_popen = None
+        executable = self._executable
+        want_metashape = bool(include_metashape and executable is not None)
+        self._machine_stage2_pending = want_metashape
+        self.machine_info_refresh_button.setEnabled(False)
+        self.machine_info_refresh_button.setToolTip(
+            "Lecture des informations de cette machine en cours…"
+        )
+        if self._machine_info is None:
+            self.machine_info_label.setText("Cette machine : lecture des informations…")
+        try:
+            thread = threading.Thread(
+                target=self._run_machine_chain,
+                args=(request_id, disk_path, include_metashape, executable, cancel_event),
+                name=f"machine-info-{request_id}",
+                daemon=True,
+            )
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - jamais de crash UI au lancement d'un thread
+            LOGGER.warning("Démarrage de la collecte machine impossible : %s", exc)
+            self._machine_stage2_pending = False
+            self._set_machine_refresh_idle()
+            self.machine_info_label.setText(
+                "Cette machine : collecte en arrière-plan indisponible"
+            )
+            self.machine_info_label.setToolTip(str(exc))
+
+    def _run_machine_chain(
+        self,
+        request_id: int,
+        disk_path: Path | None,
+        include_metashape: bool,
+        executable: Path | None,
+        cancel_event: threading.Event,
+    ) -> None:
+        """Exécuté dans le thread daemon local au panneau (jamais dans l'UI)."""
+        try:
+            base = machine_info.collect_base_info(disk_path=disk_path)
+        except Exception as exc:  # noqa: BLE001 - sécurité ultime côté thread de fond
+            LOGGER.warning("Collecte système de la machine en échec : %s", exc)
+            base = machine_info.MachineInfo(
+                cpu_name=None,
+                cpu_name_raw="",
+                physical_cores=None,
+                logical_threads=None,
+                ram_total_bytes=None,
+                ram_available_bytes=None,
+                os_label="inconnue",
+                notes=(f"Lecture système en échec : {exc}",),
+            )
+        if not self._emit_machine_signal(
+            self._machine_stage1_ready, cancel_event, base, request_id
+        ):
+            return
+        if not include_metashape or executable is None or cancel_event.is_set():
+            return
+
+        with self._probe_chain_lock:
+            if cancel_event.is_set():
+                return
+            if self._coordinator.is_busy or self._coordinator.is_thread_running():
+                snapshot = machine_info.MetashapeGpuSnapshot(
+                    error_note=(
+                        "Une opération est en cours : lecture GPU de Metashape non lancée "
+                        "(GPU listés par Windows). Cliquez sur « Actualiser » une fois "
+                        "l'opération terminée."
+                    )
+                )
+            else:
+                try:
+                    snapshot = machine_info.collect_metashape_gpus(
+                        executable,
+                        timeout_seconds=machine_info.DEFAULT_PROBE_TIMEOUT_SECONDS,
+                        cancel_event=cancel_event,
+                        on_process_started=lambda proc: self._register_probe_process(
+                            request_id, cancel_event, proc
+                        ),
+                        spawn_lock=self._probe_spawn_lock,
+                    )
+                except Exception as exc:  # noqa: BLE001 - garantir le retour à l'état repos de l'UI
+                    LOGGER.exception("Erreur inattendue de la sonde GPU Metashape")
+                    snapshot = machine_info.MetashapeGpuSnapshot(
+                        error_note=(
+                            f"La lecture GPU de Metashape a échoué ({exc}) : "
+                            "GPU listés par Windows."
+                        )
+                    )
+            if snapshot.cancelled or cancel_event.is_set():
+                return
+            self._emit_machine_signal(
+                self._machine_metashape_ready, cancel_event, snapshot, request_id
+            )
+
+    @staticmethod
+    def _emit_machine_signal(
+        signal: Any, cancel_event: threading.Event, *args: object
+    ) -> bool:
+        if cancel_event.is_set():
+            return False
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            # Le QObject C++ a été détruit pendant une fermeture concurrente.
+            return False
+        return True
+
+    def _register_probe_process(
+        self,
+        request_id: int,
+        cancel_event: threading.Event,
+        proc: subprocess.Popen[str],
+    ) -> None:
+        keep = False
+        with self._probe_lock:
+            if request_id == self._machine_request_id and not cancel_event.is_set():
+                self._probe_popen = proc
+                keep = True
+            else:
+                self._orphan_procs.append(proc)
+                self._orphan_procs = [p for p in self._orphan_procs if p.poll() is None]
+        if not keep:
+            machine_info.stop_probe_process(proc, wait=False)
+
+    def cancel_machine_probe(self, *, wait: bool = True) -> None:
+        """Annule la sonde matérielle en ne touchant qu'à notre propre ``Popen``.
+
+        Appelé uniquement depuis le thread principal Qt (avant tout lancement
+        Metashape — évite que ``tasklist`` de ``create_and_open`` prenne notre
+        sonde pour une instance ouverte — et dans ``stop_poll()`` pour la
+        fermeture/reset). Ne tue jamais par nom d'image et ne bloque jamais sur
+        ``thread.join()``. Réactive toujours le bouton « Actualiser » au repos.
+        """
+        with self._probe_lock:
+            self._machine_request_id += 1
+            cancel_event = self._probe_cancel_event
+            proc = self._probe_popen
+            self._probe_cancel_event = None
+            self._probe_popen = None
+        if cancel_event is not None:
+            cancel_event.set()
+        self._machine_stage2_pending = False
+        to_stop: list[object] = [proc] if proc is not None else []
+        if wait:
+            with self._probe_spawn_lock:
+                with self._probe_lock:
+                    late = self._probe_popen
+                    self._probe_popen = None
+                    orphans = list(self._orphan_procs)
+                    self._orphan_procs.clear()
+            if late is not None:
+                to_stop.append(late)
+            to_stop.extend(orphans)
+        else:
+            with self._probe_lock:
+                self._orphan_procs = [
+                    p for p in self._orphan_procs if p.poll() is None
+                ]
+        seen: set[int] = set()
+        for candidate in to_stop:
+            if candidate is None or id(candidate) in seen:
+                continue
+            seen.add(id(candidate))
+            machine_info.stop_probe_process(candidate, wait=wait)
+        self._set_machine_refresh_idle()
+
+    def _on_machine_stage1(self, base: object, request_id: int) -> None:
+        if request_id != self._machine_request_id or self._coordinator.closing:
+            return
+        if not isinstance(base, machine_info.MachineInfo):
+            return
+        previous = self._machine_info
+        if (
+            previous is not None
+            and previous.gpu_source == "metashape"
+            and not self._machine_stage2_pending
+        ):
+            base = replace(
+                base,
+                gpus=previous.gpus,
+                gpu_source=previous.gpu_source,
+                gpu_mask=previous.gpu_mask,
+                cpu_enable=previous.cpu_enable,
+                notes=tuple(dict.fromkeys((*previous.notes, *base.notes))),
+            )
+        self._machine_info = base
+        self._apply_machine_info_to_widgets()
+        self.machine_info_refresh_button.setEnabled(True)
+        if self._machine_stage2_pending:
+            self.machine_info_refresh_button.setToolTip(
+                "Lecture de la configuration GPU de Metashape en cours… "
+                "Cliquer pour relancer la lecture."
+            )
+        else:
+            self._reset_machine_refresh_tooltip()
+
+    def _on_machine_metashape_ready(self, snapshot: object, request_id: int) -> None:
+        if request_id != self._machine_request_id or self._coordinator.closing:
+            return
+        if not isinstance(snapshot, machine_info.MetashapeGpuSnapshot):
+            return
+        self._machine_stage2_pending = False
+        self._set_machine_refresh_idle()
+        if snapshot.cancelled or self._machine_info is None:
+            return
+        self._machine_info = self._machine_info.with_metashape_snapshot(snapshot)
+        self._apply_machine_info_to_widgets()
+
+    def _apply_machine_info_to_widgets(self) -> None:
+        info = self._machine_info
+        if info is None:
+            return
+        self.machine_info_label.setText(machine_info.format_machine_summary(info))
+        self.machine_info_label.setToolTip(machine_info.format_machine_tooltip(info))
+
+    def _sync_machine_disk_anchor(self) -> None:
+        """Vérifie en mémoire si le volume du dataset change (aucune I/O ici)."""
+        disk_path = self._dataset_disk_path()
+        anchor = machine_info.disk_anchor_for(disk_path)
+        if anchor == self._machine_disk_anchor:
+            return
+        if self._machine_info is None or self._machine_stage2_pending:
+            # Ne pas mémoriser l'ancre tant que le préchargement n'a pas été lancé :
+            # un prochain refresh_buttons() après la fin de la sonde le relancera.
+            return
+        self._machine_disk_anchor = anchor
+        self.preload_machine_info()
 
     def reset(self) -> None:
         """Réinitialise le suivi et masque le panneau."""
@@ -281,6 +629,7 @@ class MetashapePanel(QGroupBox):
 
     def refresh_buttons(self, busy_task: WorkerTask | None = None) -> None:
         """Actualise l'activation, les infobulles et l'état du projet Metashape."""
+        self._sync_machine_disk_anchor()
         if self._session.report is None:
             self._set_project_label("Projet : absent")
             self._lock_metashape_buttons(
@@ -434,6 +783,7 @@ class MetashapePanel(QGroupBox):
                 f"Impossible d'ouvrir le projet Metashape : {exc}", None
             )
             return False
+        self.cancel_machine_probe(wait=True)
         self._set_metashape_running(True, "Ouverture de Metashape…")
         if self._start_metashape_worker(worker) is False:
             self._set_metashape_running(False)
@@ -509,6 +859,7 @@ class MetashapePanel(QGroupBox):
             LOGGER.warning("Impossible de préparer la création Metashape : %s", exc)
             QMessageBox.warning(self, "Metashape", str(exc))
             return
+        self.cancel_machine_probe(wait=True)
         self._set_metashape_running(True, "Création du projet Metashape en cours…")
         if self._start_metashape_worker(worker) is False:
             self._set_metashape_running(False)
@@ -535,6 +886,7 @@ class MetashapePanel(QGroupBox):
             LOGGER.warning("Impossible de préparer l'ouverture Metashape : %s", exc)
             QMessageBox.warning(self, "Metashape", str(exc))
             return
+        self.cancel_machine_probe(wait=True)
         self._set_metashape_running(True, "Ouverture de Metashape…")
         if self._start_metashape_worker(worker) is False:
             self._set_metashape_running(False)
